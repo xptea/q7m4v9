@@ -1,5 +1,23 @@
 # q7m4v9
 
+## Experiment on `experimental/distributed-cef`
+
+Pushes to this branch test a small native C++ project on both platforms. Each test creates a generated header and nine objects, with two jobs compiling different objects. A fresh job imports them, links an executable and runs it. The test uses the Ninja revision from Chromium 156. It does not measure Chromium compile time.
+
+To start a clean CEF trial alongside the baseline, push a commit on this branch with a subject starting with `[cef-trial] ` (including the space). Both native tests must pass first. This opt-in applies only to that push. GitHub only lists a manual dispatch if the workflow is registered on the default branch.
+
+1. One job per OS fetches and patches the pinned sources. It computes the Ninja dependency closure for the CEF targets, builds shared generated files and tools, then checks the expected compile count with a dry run.
+2. Workers restore the same checksummed snapshot, verify the checkout path, build definitions and toolchain, then compile disjoint groups of objects. The trial requests 14 Windows jobs and 4 Apple Silicon jobs, leaving one slot per OS for the baseline. The workflow also defines a 15/5 option for an exclusive dispatch. Actual concurrency depends on GitHub capacity.
+3. Each linker restores its OS snapshot and verifies worker archives against their SHA-256 digests, plan identity and exact file lists. It removes the imported compilation rules from its disposable Ninja files, checks that the objects remain inputs, then runs the original targets and codec checks. The linker's Ninja state cannot be reused for incremental builds. This workflow never writes the baseline cache, tags or releases.
+
+Intermediate artifacts expire after one day. The final `trial-build-*` archives expire after seven days. Rerun failed jobs within the retention window. Each job must finish individually within its timeout. A failed partition starts over. The trial does not checkpoint inside a partition.
+
+For timing, compare elapsed time from each seed job's start to that platform's link completion with the baseline for the same CEF pin. Include queues, packaging and transfers. The last worker to finish determines when the linker can start. Faster compilation alone does not imply a faster release.
+
+Run `python scripts/test_scatter.py` with Python 3.11+ and Ninja on PATH or set `NINJA_BIN`. These local checks use a stand-in compiler to test graph handling and rejection of bad worker output. The hosted tests use Clang.
+
+## Baseline on main
+
 Build scripts for the desktop browser engine. This is an experimental CEF distribution. The scripts do not build the browser UI.
 
 ## Build

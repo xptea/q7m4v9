@@ -8,6 +8,10 @@ on:
         type: boolean
         description: Run both full builds after native link tests pass
         default: false
+      exclusive:
+        type: boolean
+        description: Use all 20 slots when there is no baseline running
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -36,11 +40,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: windows64, runner: windows-2025, workers: 15 }
-          - { platform: macosarm64, runner: xcode-27, workers: 5 }
+          - { platform: windows64, runner: windows-2025, workers: 14, exclusive: 15 }
+          - { platform: macosarm64, runner: xcode-27, workers: 4, exclusive: 5 }
     uses: ./.github/workflows/scatter-platform.yml
     with:
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
-      workers: ${{ matrix.workers }}
+      workers: ${{ inputs.exclusive && matrix.exclusive || matrix.workers }}
       full: true

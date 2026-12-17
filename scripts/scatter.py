@@ -112,6 +112,14 @@ def select(rules, needed):
     return candidates
 
 
+def check_schedule(group):
+    goal(group)
+    preview = ninja("scatter_goal", preview=True)
+    actions = sum(bool(re.match(r"^\[\d+/\d+\]", line)) for line in preview)
+    require(actions == len(group), f"Expected {len(group)} compile steps, got {actions}. "
+            f"Check shared dependencies and timestamps. First steps: {preview[:4]}")
+
+
 def plan(count, final):
     require(2 <= count <= 15 and final, "Expected 2–15 workers and at least one target")
     require(not PLAN.exists(), "Use a fresh output directory")
@@ -133,6 +141,8 @@ def plan(count, final):
     # Interleave neighboring files in each library to spread expensive targets.
     names = sorted(pending)
     groups = [names[i::count] for i in range(count)]
+    # A missing shared prerequisite should fail before any VM downloads the tree.
+    check_schedule(names)
     goal([])
     PLAN.write_text(json.dumps({
         "run": os.getenv("GITHUB_RUN_ID"), "revision": os.getenv("GITHUB_SHA"),
@@ -159,11 +169,7 @@ def worker(index, dest):
     p = read_plan()
     require(0 <= index < len(p["groups"]), "Invalid worker number")
     group = p["groups"][index]
-    goal(group)
-    preview = ninja("scatter_goal", preview=True)
-    actions = [line for line in preview if re.match(r"^\[\d+/\d+\]", line)]
-    require(len(actions) == len(group), f"Worker expected {len(group)} compile steps, "
-            f"got {len(actions)}. The seed may be stale. First steps: {preview[:4]}")
+    check_schedule(group)
     start = time.monotonic()
     ninja("scatter_goal")
     duration = round(time.monotonic() - start, 2)
