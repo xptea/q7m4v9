@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prints the build matrix of the platforms given, comma-separated
 # ("macosarm64,linux64"), as .github/workflows/build.yml takes it:
-# [{"platform": "macosarm64", "runner": "macos-26"}, ...], from platforms.json.
+# [{"platform": "macosarm64", "runner": "xcode-27"}, ...], from platforms.json.
 # Fails on a platform that platforms.json or scripts/platforms does not have.
 set -euo pipefail
 

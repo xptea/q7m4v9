@@ -1,66 +1,42 @@
 name: Watch CEF
-
-# Every night, looks for a new version on the CEF branch of CEF_VERSION (an LTS
-# branch, which gets a commit every one to three weeks, between the afternoon
-# and 1:30 of the night, Paris time). When there is one, writes it in
-# CEF_VERSION on main and starts Build CEF for every platform of platforms.json.
-#
-# A version is started once: the next nights, CEF_VERSION has it already. A
-# build that fails is carried on by hand (Re-run failed jobs, resume_run).
-
 on:
-  # Not on the hour, when GitHub delays scheduled runs the most, or drops them.
   schedule:
-    - cron: "17 2 * * *"
-      timezone: Europe/Paris
+    - cron: '29 */6 * * *'
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: Only say whether there is a new version, without building it
-        type: boolean
-        default: false
-
 permissions:
-  contents: write # commits CEF_VERSION
-  actions: write # starts Build CEF
-
+  contents: read
+  issues: write
 concurrency:
   group: watch
   cancel-in-progress: false
-
 jobs:
-  watch:
-    name: Look for a new version
-    runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      # Its credentials stay, for the push of CEF_VERSION.
       - uses: actions/checkout@v7
         with:
-          ref: main
-
-      - name: Compute the version of the branch's last commit
-        id: latest
-        run: scripts/cef-build.sh latest-version
-
-      - name: Write it in CEF_VERSION
-        if: steps.latest.outputs.new == 'true' && !inputs.dry_run
+          persist-credentials: false
+      - name: Look for upstream changes
         env:
-          VERSION: ${{ steps.latest.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "$VERSION" > CEF_VERSION
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Move to CEF $VERSION" CEF_VERSION
-          git push origin HEAD:main
-
-      # The version is also given as cef_version, for the name of the run.
-      - name: Build it for every platform
-        if: steps.latest.outputs.new == 'true' && !inputs.dry_run
-        env:
-          VERSION: ${{ steps.latest.outputs.version }}
-        run: |
-          platforms="$(jq -r 'keys_unsorted | join(",")' platforms.json)"
-          gh workflow run build.yml --ref main -f platforms="$platforms" -f cef_version="$VERSION"
-          echo "Started Build CEF of $VERSION for $platforms." | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          branch=$(cut -d- -f2 CEF_VERSION | cut -d. -f3)
+          latest=$(gh api "repos/chromiumembedded/cef/commits/$branch" --jq .sha)
+          echo "CEF branch $branch at $latest" >> "$GITHUB_STEP_SUMMARY"
+          notify() {
+            if ! gh issue list --state open --limit 100 --json title | jq -e --arg t "$1" 'any(.[]; .title == $t)' >/dev/null; then
+              gh issue create --title "$1" --body "$2"
+            fi
+          }
+          if [[ "$latest" != "$(cat CEF_COMMIT)" ]]; then
+            notify "CEF $branch update available" "Review https://github.com/chromiumembedded/cef/commits/$branch and check the privacy patches. Run scripts/cef-build.sh latest-version to resolve CEF_VERSION and CEF_COMMIT. Update both pins together before dispatching Build CEF."
+            scripts/cef-build.sh latest-version
+            version=$(gh api "repos/chromiumembedded/cef/contents/CHROMIUM_BUILD_COMPATIBILITY.txt?ref=$latest" --jq .content |
+              base64 -d | sed -nE "s/.*'chromium_checkout': *'refs\/tags\/([0-9.]+)'.*/\1/p")
+            python3 scripts/privacy.py check --version "$version"
+          fi
+          if [[ "$branch" == 8078 && "$(date -u +%Y%m%d)" -ge 20261221 ]]; then
+            notify "Review migration from CEF 156 to 160" "The last scheduled CEF 156 refresh is January 4, 2027. Check https://chromiumembedded.github.io/cef/branches_and_building and review matching privacy patches and SDK versions."
+          fi

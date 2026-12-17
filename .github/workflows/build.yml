@@ -1,118 +1,93 @@
 name: Build CEF
-run-name: CEF ${{ inputs.cef_version || 'of CEF_VERSION' }} with codecs (${{ inputs.platforms }})
-
-# Builds CEF from source with the proprietary codecs (H.264, AAC, HEVC) that the
-# official builds leave out (https://github.com/chromiumembedded/cef/issues/3559),
-# for each platform asked, and leaves the "minimal" binary distributions as
-# artifacts, which its last job publishes (publish.yml).
-#
-# Started by hand: Actions > Build CEF > Run workflow. Each platform is a chain
-# of jobs of its own (build-platform.yml), side by side with the others. The
-# platforms are those of platforms.json, each with its script in
-# scripts/platforms.
+run-name: CEF for ${{ inputs.platforms }}
 
 on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: Platforms to build, comma-separated, as in platforms.json
-        default: macosarm64
-      cef_version:
-        description: CEF version, as in the official archive names; empty = the file CEF_VERSION
-        default: ""
-      gn_defines:
-        description: GN args added to, and overriding, those of scripts/cef-build.sh
-        default: ""
-      pgo:
-        description: Optimize with Chromium's PGO profiles, as the official builds do
-        type: boolean
-        default: true
-      variables:
-        description: Variables of the platforms' scripts, NAME=value separated by spaces (XCODE_VERSION=26.5)
-        default: ""
-      resume_run:
-        description: Carry on from the build tree that another run left (its run id); empty = check out
-        default: ""
-      resume_part:
-        description: The number of that tree's job, as in its artifact cef-state-<platform>-<part>
-        default: ""
+        description: Target platforms, comma-separated
+        default: windows64,macosarm64
+        required: true
       clean:
-        description: Build everything, without the objects of the previous build
+        description: Ignore previous build objects
         type: boolean
         default: false
+      resume_run:
+        description: Optional previous run ID at this exact commit (one platform)
+        default: ""
+      resume_part:
+        description: Optional saved part number, for example 02
+        default: ""
 
-# The build jobs run Chromium's toolchains and hooks for hours: they only read
-# the repository, and delete this run's artifacts. Only the first job writes
-# the tag of the release, and the last one the release.
 permissions:
   contents: read
-  actions: write # deleting the build trees that the next job unpacked
+  actions: write
 
-# One run per set of platforms: a retry of one platform does not wait for the
-# build of another.
 concurrency:
-  group: build-${{ inputs.platforms }}
+  group: engine-build
   cancel-in-progress: false
 
 jobs:
-  platforms:
-    name: Platforms
-    runs-on: ubuntu-latest
+  preflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      contents: write # the tag of the release
+      contents: read
+      actions: read
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      matrix: ${{ steps.check.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Read platforms.json
-        id: matrix
+      - id: check
+        name: Check source compatibility and build matrix
         env:
           PLATFORMS: ${{ inputs.platforms }}
+          RESUME: ${{ inputs.resume_run }}
+          PART: ${{ inputs.resume_part }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           matrix="$(scripts/matrix.sh "$PLATFORMS")"
           echo "$matrix" | jq .
+          if [[ -n "$RESUME$PART" ]]; then
+            [[ "$RESUME" =~ ^[0-9]+$ && "$PART" =~ ^[0-9]{2}$ ]]
+            [[ $(jq length <<<"$matrix") == 1 ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME" |
+              jq -e --arg sha "$GITHUB_SHA" '.head_sha == $sha and .head_branch == "main" and .path == ".github/workflows/build.yml" and .event == "workflow_dispatch"'
+          fi
+          for plat in $(jq -r '.[].platform' <<<"$matrix"); do
+            PLATFORM="$plat" scripts/cef-build.sh print-config
+          done
+          python3 scripts/privacy.py check
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-      # Now, while the commit of the run is still main's head: see tag_version
-      # in scripts/cef-build.sh.
-      - name: Tag the version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CEF_VERSION: ${{ inputs.cef_version }}
-        run: scripts/cef-build.sh tag
-
   build:
-    name: ${{ matrix.platform }}
-    needs: platforms
+    needs: preflight
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.matrix) }}
+        include: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     uses: ./.github/workflows/build-platform.yml
     with:
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
-      cef_version: ${{ inputs.cef_version }}
-      gn_defines: ${{ inputs.gn_defines }}
-      pgo: ${{ inputs.pgo }}
-      variables: ${{ inputs.variables }}
       resume_run: ${{ inputs.resume_run }}
       resume_part: ${{ inputs.resume_part }}
       clean: ${{ inputs.clean }}
+      pgo: true
 
-  # Once every platform is done, even when one failed or the run was cancelled:
-  # those that finished are published. "Re-run failed jobs" runs it again, which
-  # adds the platforms built again to the release.
-  publish:
-    name: Publish
+  cleanup:
     needs: build
-    if: always()
-    permissions:
-      contents: write # the release
-      actions: write # reading the run's artifacts, deleting its build trees
-    uses: ./.github/workflows/publish.yml
-    with:
-      drop_trees: ${{ needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Remove intermediate checkpoints after successful builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/cef-build.sh drop-artifacts cef-state-

@@ -21,8 +21,6 @@
 #   drop-objects            delete the objects that other runs saved for this platform
 #   latest-version          the version of the last commit of CEF_VERSION's branch,
 #                           and whether it is a new one (.github/workflows/watch.yml)
-#   tag                     tag the run's commit with CEF_VERSION, for its release (.github/workflows/build.yml)
-#   publish                 upload the distributions of DIST_DIR to their release
 #   drop-artifacts <prefix> delete the artifacts of a run whose name starts with <prefix>
 #
 # A build starts from the objects of the last one of the same platform and CEF
@@ -36,14 +34,14 @@
 #
 # Settings come from the environment:
 #   PLATFORM               the platform, a file of scripts/platforms without its .sh
-#                          (every stage but latest-version, tag, publish and drop-artifacts)
+#                          (every stage but latest-version and drop-artifacts)
 #   CEF_VERSION            as in the official archive names; the file CEF_VERSION when empty
 #   CEF_BRANCH, CEF_COMMIT read from CEF_VERSION when empty
 #   GN_DEFINES_EXTRA       GN args added after the others, which they override
 #   CEF_PGO                "false" to build without Chromium's PGO profiles
 #   JOB_START              when the job started (seconds since the epoch), for build
 #   BUILD_UNTIL_MINUTE     how many minutes after JOB_START the build stops (300)
-#   SOURCE_RUN_ID          publish and drop-artifacts: the run whose artifacts they
+#   SOURCE_RUN_ID          drop-artifacts: the run whose artifacts they
 #                          handle (this run when empty)
 #
 # Adapted from scripts/cef-build.sh of https://github.com/qinuoyun/bottreas-cef
@@ -100,6 +98,11 @@ load_version() {
   # ... and its versions after the commit ("+g62e98ba+").
   commit="${CEF_VERSION#*+g}"
   CEF_COMMIT="${CEF_COMMIT:-${commit%%+*}}"
+  local locked
+  locked="$(tr -d '[:space:]' < "$ROOT/CEF_COMMIT")"
+  [[ "$locked" =~ ^[a-f0-9]{40}$ && "$locked" == "$CEF_COMMIT"* ]] ||
+    fail "CEF_COMMIT must match the revision in CEF_VERSION."
+  CEF_COMMIT="$locked"
 }
 
 # ---------------------------------------------------------------------------
@@ -176,6 +179,9 @@ gn_defines() {
   defines="$defines symbol_level=0"
   # A compiler warning must not cost a day of build.
   defines="$defines treat_warnings_as_errors=false"
+  # Preserve Safe Browsing, certificate updates, sandbox and PGO defaults.
+  defines="$defines use_official_google_api_keys=false google_api_key= google_default_client_id= google_default_client_secret="
+  defines="$defines enable_hangout_services_extension=false disable_fieldtrial_testing_config=true enable_remoting=false"
   platform_defines="$(platform_gn_defines)"
   if [[ -n "$platform_defines" ]]; then defines="$defines $platform_defines"; fi
   # Official builds use Chromium's PGO profiles; without them, they must be off.
@@ -201,6 +207,8 @@ print_config() {
 }
 
 prepare() {
+  [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ||
+    fail "Disk preparation is only for disposable GitHub-hosted runners."
   echo "Disk: $(disk)"
   platform_prepare
   echo "Disk: $(disk)"
@@ -211,7 +219,7 @@ fetch() {
   echo "CEF $CEF_VERSION for $PLATFORM: branch $CEF_BRANCH, commit $CEF_COMMIT"
   mkdir -p "$WORK"
   curl -fsSL -o "$WORK/automate-git.py" \
-    "https://raw.githubusercontent.com/chromiumembedded/cef/$CEF_BRANCH/tools/automate/automate-git.py"
+    "https://raw.githubusercontent.com/chromiumembedded/cef/$CEF_COMMIT/tools/automate/automate-git.py"
 
   if [[ "${CEF_PGO:-true}" == true ]]; then pgo="--with-pgo-profiles"; fi
   # CEF's own checkout tool: depot_tools, CEF at the commit, the Chromium that
@@ -233,6 +241,8 @@ fetch() {
 
   platform_after_checkout
 
+  "$PY" "$ROOT/scripts/privacy.py" apply --src "$SRC" --version "$CHROMIUM_VERSION"
+
   # The output directory of the last build, which gn gen updates below.
   local objects=false
   if restore_objects; then objects=true; fi
@@ -243,6 +253,10 @@ fetch() {
   (cd "$SRC/cef" && env GN_DEFINES="$(gn_defines)" GN_OUT_CONFIGS="$OUT_CONFIG" \
     "$ARCH_ENV=1" "$PY" tools/gclient_hook.py)
   cat "$OUT/args.gn"
+  "$PY" "$ROOT/scripts/privacy.py" verify --src "$SRC" --version "$CHROMIUM_VERSION"
+  for key in google_api_key google_default_client_id google_default_client_secret; do
+    grep -Eq "^ *$key *= *\"\" *$" "$OUT/args.gn" || fail "Nonempty or missing $key"
+  done
   grep -q 'proprietary_codecs *= *true' "$OUT/args.gn" || fail "args.gn lacks proprietary_codecs = true."
   grep -q 'ffmpeg_branding *= *"Chrome"' "$OUT/args.gn" || fail "args.gn lacks ffmpeg_branding = \"Chrome\"."
   check_configured_codecs
@@ -427,6 +441,8 @@ distrib() {
   [[ -f "$out/$DIST_NAME.tar.bz2" ]] || fail "Expected $DIST_NAME.tar.bz2, got: $(ls "$out")"
   mv "$out/$DIST_NAME.tar.bz2" "$DIST_DIR/"
   cp "$OUT/args.gn" "$DIST_DIR/$DIST_NAME.args.gn"
+  cp "$ROOT/privacy/upstream.json" "$DIST_DIR/$DIST_NAME.privacy.json"
+  cp "$ROOT/privacy/LICENSE.ungoogled-chromium" "$DIST_DIR/$DIST_NAME.privacy-license.txt"
   (cd "$DIST_DIR" && sha256 "$DIST_NAME.tar.bz2" > "$DIST_NAME.tar.bz2.sha256")
   cat "$DIST_DIR/$DIST_NAME.tar.bz2.sha256"
   ls -lh "$DIST_DIR"
@@ -503,76 +519,6 @@ unpack() {
   fi
 }
 
-# Tags the commit of this run with CEF_VERSION, the tag of its release, unless
-# that tag is there already. GitHub refuses the GITHUB_TOKEN a tag on a commit
-# whose workflows differ from those of the default branch's head, which the
-# commit of a run becomes when a workflow changes in the day and a half that the
-# run lasts: the tag is made when the run starts, and publish makes the release
-# on it. The build goes on without it, which leaves the release to make by hand.
-tag_version() {
-  local repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-  if [[ -n "$(git ls-remote "$repo" "refs/tags/$CEF_VERSION")" ]]; then
-    echo "The tag $CEF_VERSION is there already."
-  elif gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$CEF_VERSION" -f sha="$GITHUB_SHA" > /dev/null; then
-    echo "Tagged $GITHUB_SHA with $CEF_VERSION."
-  else
-    echo "::warning title=No tag $CEF_VERSION::GitHub refused the tag, which the release of this run needs: push it on $GITHUB_SHA by hand, then run Publish CEF with this run's id."
-  fi
-}
-
-# Creates the release of the distributions in DIST_DIR (one sub-directory per
-# platform there), or adds them to it. Its tag is their CEF version, read from
-# their names: the build may have been given another one than CEF_VERSION.
-publish() {
-  local files=() file version="" name this notes target
-  while IFS= read -r file; do files+=("$file"); done < <(find "$DIST_DIR" -type f -name 'cef_binary_*_minimal.*' | sort)
-  (( ${#files[@]} > 0 )) || fail "No distributions in $DIST_DIR."
-  for file in "${files[@]}"; do
-    name="$(basename "$file")"
-    this="${name#cef_binary_}"
-    this="${this%%_*}"
-    [[ -z "$version" || "$this" == "$version" ]] || fail "Distributions of two versions: $version and $this."
-    version="$this"
-    if [[ "$name" == *.sha256 ]]; then (cd "$(dirname "$file")" && sha256 -c "$name"); fi
-  done
-
-  notes="CEF $version, minimal distributions built from source with the proprietary codecs (H.264, AAC, HEVC) that the official builds leave out.
-
-Each archive comes with its SHA-256 and the \`args.gn\` it was built with.
-
-H.264, AAC and HEVC are covered by patents in many countries: whoever distributes these binaries is responsible for the patent licences that apply to them.
-
-Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/${SOURCE_RUN_ID:-$GITHUB_RUN_ID}"
-  if gh release view "$version" > /dev/null 2>&1; then
-    gh release upload "$version" "${files[@]}" --clobber
-  elif [[ -n "$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$version")" ]]; then
-    # Made by the tag stage when the run started: see tag_version.
-    gh release create "$version" "${files[@]}" --verify-tag \
-      --title "CEF $version with proprietary codecs" --notes "$notes"
-  else
-    # The commit that the build ran on, not the branch's head now.
-    target="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${SOURCE_RUN_ID:-$GITHUB_RUN_ID}" --jq .head_sha)"
-    gh release create "$version" "${files[@]}" --target "$target" \
-      --title "CEF $version with proprietary codecs" --notes "$notes"
-  fi
-  # GitHub renames some characters of asset names; "+" must survive. Right
-  # after an upload, the API may still list the release without the new assets:
-  # a missing one is looked for again a few times before failing.
-  local assets missing attempt
-  for attempt in 1 2 3 4 5; do
-    assets="$(gh release view "$version" --json assets --jq '.assets[].name')"
-    missing=""
-    for file in "${files[@]}"; do
-      grep -qxF "$(basename "$file")" <<< "$assets" || { missing="$(basename "$file")"; break; }
-    done
-    [[ -n "$missing" ]] || break
-    (( attempt < 5 )) || fail "The release has no asset named $missing."
-    echo "The release does not list $missing yet; looking again in $(( attempt * 5 ))s."
-    sleep $(( attempt * 5 ))
-  done
-  echo "Published $version"
-}
-
 # Deletes the artifacts of the run whose name starts with $1.
 drop_artifacts() {
   local prefix="${1:?usage: cef-build.sh drop-artifacts <name prefix>}" id
@@ -626,6 +572,7 @@ latest_version() {
   [[ -n "$tag" ]] || fail "No Chromium tag in CEF's CHROMIUM_BUILD_COMPATIBILITY.txt."
   echo "$tag" | awk -F. '{ printf "MAJOR=%s\nMINOR=%s\nBUILD=%s\nPATCH=%s\n", $1, $2, $3, $4 }' > "$dir/src/chrome/VERSION"
   latest="$("$PY" "$dir/src/cef/tools/cef_version.py" current "$dir/src" | tr -d '\r')"
+  output "commit=$(git -C "$dir/src/cef" rev-parse HEAD)"
   rm -rf "$dir"
   [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-$tag$ ]] ||
     fail "cef_version.py gave '$latest', not a version of branch $CEF_BRANCH at Chromium $tag."
@@ -691,14 +638,9 @@ case "$stage" in
     load_version
     run_stage latest_version
     ;;
-  tag)
-    load_version
-    run_stage tag_version
-    ;;
-  publish) run_stage publish ;;
   drop-artifacts) drop_artifacts "${2:-}" ;;
   *)
-    echo "usage: $0 print-config|prepare|find-objects|fetch|restore|build|check-codecs|distrib|save|save-objects|drop-objects|latest-version|tag|publish|drop-artifacts <prefix>" >&2
+    echo "usage: $0 print-config|prepare|find-objects|fetch|restore|build|check-codecs|distrib|save|save-objects|drop-objects|latest-version|drop-artifacts <prefix>" >&2
     exit 2
     ;;
 esac

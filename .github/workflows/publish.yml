@@ -1,68 +1,31 @@
-name: Publish CEF
-
-# Publishes the distributions that a "Build CEF" run made. It is that run's last
-# job, which build.yml calls once its platforms are done, whatever happened to
-# them: a platform that fails does not hold back those that finished, and a
-# platform built again in a later run adds itself to the same release (its tag
-# is the CEF version). Uploads replace the assets of the same name.
-#
-# It is called rather than started by the end of the run (workflow_run): GitHub
-# starts no workflow on the end of a run that the GITHUB_TOKEN started, as Watch
-# CEF starts Build CEF. The release is made on the tag that the run's first job
-# made (see tag_version in scripts/cef-build.sh). Started by hand with a run id,
-# it publishes that run again.
-
+name: Draft release
 on:
-  workflow_call:
-    inputs:
-      drop_trees:
-        description: Delete the run's build trees, when all its platforms succeeded
-        type: boolean
-        default: false
   workflow_dispatch:
     inputs:
       run_id:
-        description: The id of the "Build CEF" run to publish
+        description: Successful Build CEF run ID reviewed for both platforms
         required: true
-
 permissions:
-  contents: write # the release
-  actions: write # reading the run's artifacts, deleting its build trees
-
+  contents: write
+  actions: read
 jobs:
-  publish:
-    name: Publish the release
-    runs-on: ubuntu-latest
+  draft:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      SOURCE_RUN_ID: ${{ inputs.run_id || github.run_id }}
+      RUN: ${{ inputs.run_id }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Look for distributions
-        id: find
+      - name: Check origin and create a draft from verified archives
         run: |
-          count=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name | startswith("cef-distrib-")) | select(.expired | not)] | length')
-          echo "Run $SOURCE_RUN_ID has $count distributions."
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/download-artifact@v8
-        if: steps.find.outputs.count != '0'
-        with:
-          pattern: cef-distrib-*
-          path: ${{ runner.temp }}/cef-distrib
-          run-id: ${{ env.SOURCE_RUN_ID }}
-          github-token: ${{ github.token }}
-
-      - name: Create or update the release
-        if: steps.find.outputs.count != '0'
-        run: scripts/cef-build.sh publish
-
-      # Only a run that succeeded: a failed or cancelled one keeps its trees, to
-      # carry on from them (resume_run) within their seven days.
-      - name: Delete the run's remaining build trees
-        if: inputs.drop_trees
-        run: scripts/cef-build.sh drop-artifacts cef-state-
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          export GH_REPO="$GITHUB_REPOSITORY"
+          sha=$(gh api "repos/$GH_REPO/actions/runs/$RUN" |
+            jq -er 'select(.path == ".github/workflows/build.yml" and .event == "workflow_dispatch" and .head_branch == "main" and .conclusion == "success") | .head_sha')
+          for platform in windows64 macosarm64; do
+            gh run download "$RUN" -n "cef-distrib-$platform" -D "$platform"
+            (cd "$platform" && sha256sum -c *tar.bz2.sha256 && test -s *privacy.json)
+          done
+          gh release create "build-$RUN" windows64/* macosarm64/* --draft --target "$sha" \
+            --title "Engine build $RUN" --notes "Source and checks: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN. See the bundled privacy manifest and licenses. Review codec distribution rights before publishing."

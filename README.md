@@ -1,0 +1,27 @@
+# q7m4v9
+
+Build scripts for the desktop browser engine. This is an experimental CEF distribution. The scripts do not build the browser UI.
+
+## Build
+
+Use **Actions → Build CEF → Run workflow** on main. The defaults build Windows x64 and macOS arm64 in parallel on standard GitHub-hosted runners. Each target uses all its available CPU cores. To retry a single target, enter just `windows64` or `macosarm64`. Intel Mac support is available separately as `macosx64`.
+
+A lightweight check verifies pinned patches against the affected Chromium files first. Full builds then check out the pinned CEF commit, apply the patches, run CEF’s hooks and check the patches again. They enable proprietary codecs and PGO, check for H.264 and AAC decoder objects and upload the archives with build arguments, hashes and the patch manifest. Compilation alone does not establish playback, privacy or release readiness.
+
+**Run platform preparation only on disposable GitHub-hosted VMs.** It removes unused SDKs and tools to make space. Do not run it on a development machine.
+
+Each platform saves a compressed, checksummed build tree before its six-hour job expires. The next job verifies and restores the tree and resumes Ninja. Failed uploads can lose work since the previous checkpoint. Prefer GitHub’s **Re-run failed jobs**. For a new run at the same commit, supply the original run ID, a single platform and the two-digit part from a surviving `cef-state-<platform>-<part>` artifact. Completed builds save objects for incremental builds on the same branch. Use **clean** for a fresh build.
+
+## Privacy and updates
+
+The [patch manifest](privacy/upstream.json) pins five upstream [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) patches covering Autofill crowdsourcing, remote avatars, GAIA authentication, WebRTC log uploads and variations seed fetching. Google API credentials are blank. This is a subset. There is no guarantee of zero Google traffic. No blanket domain substitution or removal of Safe Browsing, certificate updates or sandboxing is intended. Verify network behavior, sign-in, settings, permissions and media playback on both systems before distribution.
+
+Run `python scripts/privacy.py check` with Python 3.11+ and Git for the small source compatibility check. A hash mismatch, branch mismatch or rejected patch stops the build.
+
+**Watch CEF** checks the pinned upstream branch every six hours and opens an issue on changes. It does not automatically release binaries. Review Chromium security notices separately because CEF updates can lag. Review the proposed version and full revision from the check, update `CEF_VERSION` and `CEF_COMMIT` together, then run Build CEF. For a branch change review SDKs, privacy pins and the [CEF schedule](https://chromiumembedded.github.io/cef/branches_and_building). Branch 8078 is due for replacement in early January 2027.
+
+**Draft release** accepts a successful main build run ID, checks both archives and creates an unpublished draft. Test the build, review notices and applicable codec licenses before publishing. GitHub Actions artifacts on a public project are accessible to signed-in users even without a release.
+
+## Sources
+
+Based on [Kodein](https://github.com/KodeinKoders/BoCEFwPC/tree/42a8ca6d7c7820e40da139c0820a3d2260946937) with Mac support from [Dray](https://github.com/monorepo-labs/dray-cef/tree/8600246928fbc7d61d175f8778cb7ecae39ebcf7). See [original notes](KODEIN.adoc) for the upstream design. The workflows in this repository differ. See [script license](LICENSE) and [privacy patch license](privacy/LICENSE.ungoogled-chromium). Chromium and CEF retain their own licenses.

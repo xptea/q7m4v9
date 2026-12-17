@@ -1,0 +1,11 @@
+{
+  "ref": "28a211ab4ab6b83d919966a4f58a6df23cf4fb29",
+  "version": "156.0.8078.79-1",
+  "patches": {
+    "patches/core/inox-patchset/0003-disable-autofill-download-manager.patch": "4758d5faebbe0c7d0fd5f341fee4cfca4c62a1e3b7d779a700de1ce32970306d",
+    "patches/core/ungoogled-chromium/disable-profile-avatar-downloading.patch": "84cc8372fb564555d3fbda4c9579429ee7a3c3119f7625b6bc89dda30ff5c289",
+    "patches/core/ungoogled-chromium/disable-gaia.patch": "046ed0cf962254b1963da43ce57c2b2cab399bab722d3a0565cc59bf3c035112",
+    "patches/core/ungoogled-chromium/disable-webrtc-log-uploader.patch": "87025da2cd78fc438fddbaabb151804caf301f5feb6d5803ac1458f480b44435",
+    "patches/core/bromite/disable-fetching-field-trials.patch": "8d55f9b26d9895cde978357652b4bfeee531575de5205cf344f89333eaa90eb6"
+  }
+}
