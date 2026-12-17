@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Per-job driver. Uses only the experiment's artifacts and disposable disk.
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/cef-build.sh"
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ||
+  fail "Only run the distributed driver on a disposable GitHub-hosted machine."
+[[ "${PLATFORM:-}" == windows64 || "${PLATFORM:-}" == macosarm64 ]] || fail "Unexpected platform"
+load_version
+load_platform
+export JOBS="$(platform_cpus)"
+PARTS="$RUNNER_TEMP/scatter-parts"
+if [[ "$SIZE" == sample ]]; then
+  OUT="$RUNNER_TEMP/scatter-sample"
+  BUILD_TARGETS=(check)
+  PY=python
+elif [[ "$SIZE" == cef ]]; then
+  export NINJA_BIN="$NINJA"
+  if [[ "$PLATFORM" == windows64 ]]; then NINJA_BIN="$(cygpath -m "$NINJA.exe")"; fi
+else
+  fail "Unknown test size"
+fi
+
+scatter() {
+  (cd "$OUT" && "$PY" "$ROOT/scripts/scatter.py" "$@")
+}
+
+restore_seed() {
+  if [[ "$SIZE" == cef ]]; then
+    restore
+    toolchain_key > "$RUNNER_TEMP/toolchain-now"
+    diff -u "$OUT/scatter-toolchain" "$RUNNER_TEMP/toolchain-now"
+    [[ "$(cat "$OUT/scatter-root")" == "$WORK" ]] || fail "Incompatible checkout path"
+  else
+    mkdir -p "$OUT"
+    (cd "$STATE_DIR" && sha256 -c SHA256SUMS)
+    tar -C "$OUT" -xf "$STATE_DIR/sample.tar"
+  fi
+}
+
+case "$1" in
+  seed)
+    if [[ "$SIZE" == cef ]]; then
+      fetch
+      toolchain_key > "$OUT/scatter-toolchain"
+      echo "$WORK" > "$OUT/scatter-root"
+    else
+      mkdir -p "$OUT" "$STATE_DIR"
+      (cd "$OUT" && "$PY" "$ROOT/scripts/scatter_fixture.py")
+    fi
+    export DEPOT_TOOLS_UPDATE=0
+    scatter plan "$COUNT" "${BUILD_TARGETS[@]}"
+    if [[ "$SIZE" == cef ]]; then
+      save
+    else
+      tar -C "$OUT" -cf "$STATE_DIR/sample.tar" .
+      (cd "$STATE_DIR" && sha256 sample.tar > SHA256SUMS)
+    fi
+    echo "shards=$("$PY" -c 'import os,json; print(json.dumps(list(range(int(os.environ["COUNT"])))))')" >> "$GITHUB_OUTPUT"
+    ;;
+  worker)
+    restore_seed
+    export DEPOT_TOOLS_UPDATE=0
+    scatter worker "$PART" "$PARTS"
+    ;;
+  restore)
+    restore_seed
+    ;;
+  link)
+    export DEPOT_TOOLS_UPDATE=0
+    scatter link "$PARTS"
+    if [[ "$SIZE" == cef ]]; then
+      check_codecs
+      distrib
+    else
+      "$OUT/demo.exe"
+      echo "Native executable passed on $PLATFORM." | tee -a "$GITHUB_STEP_SUMMARY"
+    fi
+    ;;
+  *) fail "Expected seed, worker, restore or link" ;;
+esac

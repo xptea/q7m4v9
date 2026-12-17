@@ -627,6 +627,9 @@ annotate_failure() {
   fi
 }
 
+# The experimental fan-out driver shares the pinned fetch and packaging steps.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 stage="${1:-}"
 case "$stage" in
   print-config | prepare | find-objects | fetch | restore | build | check-codecs | distrib | save | save-objects | drop-objects)

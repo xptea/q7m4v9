@@ -1,0 +1,46 @@
+name: Distributed build experiment
+on:
+  push:
+    branches: [experimental/distributed-cef]
+  workflow_dispatch:
+    inputs:
+      build_cef:
+        type: boolean
+        description: Run both full builds after native link tests pass
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: distributed-cef-experiment
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/experimental/distributed-cef'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows64, runner: windows-2025 }
+          - { platform: macosarm64, runner: xcode-27 }
+    uses: ./.github/workflows/scatter-platform.yml
+    with:
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      workers: 2
+      full: false
+
+  chromium:
+    needs: smoke
+    if: inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows64, runner: windows-2025, workers: 15 }
+          - { platform: macosarm64, runner: xcode-27, workers: 5 }
+    uses: ./.github/workflows/scatter-platform.yml
+    with:
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      workers: ${{ matrix.workers }}
+      full: true
