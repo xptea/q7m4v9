@@ -36,7 +36,7 @@ jobs:
       - &small
         name: Get Ninja for native test
         if: '!inputs.full'
-        run: python -m pip install ninja==1.13.0
+        run: python -m pip install ninja==1.12.1.1
       - name: Check pinned patches
         if: inputs.full
         run: python scripts/privacy.py check

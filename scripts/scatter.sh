@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Per-job driver. Uses only the experiment's artifacts and disposable disk.
 set -euo pipefail
+# GNU tar treats a drive-letter archive path as a remote host.
+if [[ "${RUNNER_OS:-}" == Windows ]]; then RUNNER_TEMP="$(cygpath -u "$RUNNER_TEMP")"; fi
 source "$(dirname "${BASH_SOURCE[0]}")/cef-build.sh"
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ||
   fail "Only run the distributed driver on a disposable GitHub-hosted machine."

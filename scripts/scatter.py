@@ -67,7 +67,15 @@ def targets():
 
 
 def inputs(*names):
-    return set(ninja("-t", "inputs", "-E", *names, query=True))
+    # Chromium 156 ships Ninja 1.12, which has no -E option. Undo the
+    # shell quoting of names that include spaces before matching targets.
+    def normalize(name):
+        if name.startswith("'") and name.endswith("'"):
+            name = name[1:-1].replace("'\\''", "'")
+        elif name.startswith('"') and name.endswith('"'):
+            name = name[1:-1]
+        return name.replace("\\", "/")
+    return {normalize(n) for n in ninja("-t", "inputs", *names, query=True)}
 
 
 def compile_stanzas(data):
