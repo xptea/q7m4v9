@@ -20,6 +20,7 @@ env:
 
 jobs:
   seed:
+    name: Prepare for ${{ inputs.workers }} workers
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 350 || 12 }}
     outputs:
@@ -84,7 +85,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 355 || 12 }}
     strategy:
-      fail-fast: true
+      # Keep successful partitions available for a retry if a sibling fails.
+      fail-fast: false
       matrix:
         part: ${{ fromJSON(needs.seed.outputs.shards) }}
     steps:

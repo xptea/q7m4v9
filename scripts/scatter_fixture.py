@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 
-def create(root, *, fake=False):
+def create(root, *, fake=False, parts=8):
     win = sys.platform == 'win32'
     ext = 'obj' if win else 'o'
     (root / 'obj').mkdir(parents=True, exist_ok=True)
@@ -28,15 +28,17 @@ def create(root, *, fake=False):
         "from pathlib import Path\nPath('generated.h').open('x').write('#define SALT 11\\n')\n")
     objects = []
     edges = []
-    for i in range(8):
+    for i in range(parts):
         obj = f'obj/part{i}.{ext}'
         objects.append(obj)
         edges.append(f'build {obj}: cxx part{i}.cpp || generated.h\n  defines = -DTEST\n')
         (root / f'part{i}.cpp').write_text(
             '#include "generated.h"\n' + f'int value{i}() {{ return SALT + {i}; }}\n')
+    expected = sum(11 + i for i in range(parts))
     (root / 'main.cpp').write_text(
-        ''.join(f'int value{i}();\n' for i in range(8)) +
-        'int main() { return (' + ' + '.join(f'value{i}()' for i in range(8)) + ') != 116; }\n')
+        ''.join(f'int value{i}();\n' for i in range(parts)) +
+        'int main() { return (' + ' + '.join(f'value{i}()' for i in range(parts)) +
+        f') != {expected}; }}\n')
     edges.append(f'build obj/main.{ext}: cxx main.cpp\n')
     edges.append('build demo.exe: link ' + ' '.join(objects) + f' obj/main.{ext}\n')
     # A target outside the requested closure must never be built.

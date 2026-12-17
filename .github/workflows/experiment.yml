@@ -10,8 +10,8 @@ on:
         default: false
       exclusive:
         type: boolean
-        description: Use all 20 slots when there is no baseline running
-        default: false
+        description: Use all 40 Pro slots (disable to reserve one per OS for a baseline)
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -34,17 +34,18 @@ jobs:
       full: false
 
   chromium:
+    name: CEF ${{ matrix.platform }}
     needs: smoke
     if: inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: windows64, runner: windows-2025, workers: 14, exclusive: 15 }
-          - { platform: macosarm64, runner: xcode-27, workers: 4, exclusive: 5 }
+          - { platform: windows64, runner: windows-2025, workers: 35, shared: 34 }
+          - { platform: macosarm64, runner: xcode-27, workers: 5, shared: 4 }
     uses: ./.github/workflows/scatter-platform.yml
     with:
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
-      workers: ${{ inputs.exclusive && matrix.exclusive || matrix.workers }}
+      workers: ${{ github.event_name == 'workflow_dispatch' && !inputs.exclusive && matrix.shared || matrix.workers }}
       full: true

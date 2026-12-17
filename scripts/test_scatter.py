@@ -1,14 +1,38 @@
 import contextlib
+import os
 from pathlib import Path
 import runpy
 import shutil
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 here = Path(__file__).resolve().parent
 scatter = types.SimpleNamespace(**runpy.run_path(str(here / "scatter.py")))
 fixture = runpy.run_path(str(here / "scatter_fixture.py"))
+
+
+class ProCapacity(unittest.TestCase):
+    def test_full_matrices(self):
+        for platform, count in (("windows64", 35), ("macosarm64", 5)):
+            with self.subTest(platform=platform), patch.dict(os.environ, PLATFORM=platform), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed, results = root / "seed", root / "results"
+                fixture["create"](seed, fake=True, parts=2 * count)
+                with contextlib.chdir(seed):
+                    with self.assertRaisesRegex(ValueError, "workers"):
+                        scatter.plan(count + 1, ["check"])
+                    scatter.plan(count, ["check"])
+                    groups = scatter.read_plan()["groups"]
+                    self.assertEqual([len(g) for g in groups], [3] + [2] * (count - 1))
+                for i in range(count):
+                    with contextlib.chdir(shutil.copytree(seed, root / str(i))):
+                        scatter.worker(i, results)
+                with contextlib.chdir(seed):
+                    scatter.link(results)
+                    self.assertTrue(Path("demo.exe").exists())
 
 
 class Handoff(unittest.TestCase):

@@ -121,7 +121,8 @@ def check_schedule(group):
 
 
 def plan(count, final):
-    require(2 <= count <= 15 and final, "Expected 2–15 workers and at least one target")
+    limit = 5 if os.getenv("PLATFORM") == "macosarm64" else 35
+    require(2 <= count <= limit and final, f"Expected 2–{limit} workers and at least one target")
     require(not PLAN.exists(), "Use a fresh output directory")
     goal([])
     rules = targets()
