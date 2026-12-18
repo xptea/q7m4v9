@@ -18,6 +18,13 @@ if [[ "$SIZE" == sample ]]; then
 elif [[ "$SIZE" == cef ]]; then
   export NINJA_BIN="$NINJA"
   if [[ "$PLATFORM" == windows64 ]]; then NINJA_BIN="$(cygpath -m "$NINJA.exe")"; fi
+  # Only this pinned Chromium has been checked for this SDK. Other pins use
+  # the usual post-checkout detection. Always recheck the actual checkout.
+  if [[ "$PLATFORM" == windows64 && "$CHROMIUM_VERSION" == 156.0.8078.149 &&
+        ${SCATTER_FAST_START:-} == true && ( "$1" == configure || "$1" == worker || "$1" == restore ) ]]; then
+    ensure_windows_sdk 10.0.28000.0 &
+    sdk_pid=$!
+  fi
 else
   fail "Unknown test size"
 fi
@@ -40,24 +47,30 @@ restore_seed() {
 }
 
 case "$1" in
-  seed)
+  configure)
     if [[ "$SIZE" == cef ]]; then
       fetch
       toolchain_key > "$OUT/scatter-toolchain"
       echo "$WORK" > "$OUT/scatter-root"
+      scatter snapshot "$RUNNER_TEMP/cef-graph.zip"
     else
       mkdir -p "$OUT" "$STATE_DIR"
       (cd "$OUT" && "$PY" "$ROOT/scripts/scatter_fixture.py")
     fi
+    ;;
+  seed)
     export DEPOT_TOOLS_UPDATE=0
     scatter plan "$COUNT" "${BUILD_TARGETS[@]}"
-    if [[ "$SIZE" == cef ]]; then
-      save
-    else
+    if [[ "$SIZE" == sample ]]; then
+      [[ ! -e "$OUT/parts.ready" ]] || fail "The seed compiled the workers' objects"
       tar -C "$OUT" -cf "$STATE_DIR/sample.tar" .
       (cd "$STATE_DIR" && sha256 sample.tar > SHA256SUMS)
     fi
     echo "shards=$("$PY" -c 'import os,json; print(json.dumps(list(range(int(os.environ["COUNT"])))))')" >> "$GITHUB_OUTPUT"
+    ;;
+  pack)
+    [[ "$SIZE" == cef ]] || fail "Only CEF uses compressed snapshots"
+    save
     ;;
   worker)
     restore_seed
@@ -78,5 +91,5 @@ case "$1" in
       echo "Native executable passed on $PLATFORM." | tee -a "$GITHUB_STEP_SUMMARY"
     fi
     ;;
-  *) fail "Expected seed, worker, restore or link" ;;
+  *) fail "Expected configure, seed, pack, worker, restore or link" ;;
 esac

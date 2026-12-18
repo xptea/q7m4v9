@@ -6,8 +6,10 @@ on:
       runner: {type: string, required: true}
       workers: {type: number, required: true}
       full: {type: boolean, required: true}
+      clean: {type: boolean, default: false}
 
 permissions:
+  actions: read
   contents: read
 defaults:
   run:
@@ -17,6 +19,7 @@ env:
   COUNT: ${{ inputs.workers }}
   SIZE: ${{ inputs.full && 'cef' || 'sample' }}
   CEF_PGO: 'true'
+  SCATTER_FAST_START: ${{ inputs.full }}
 
 jobs:
   seed:
@@ -24,7 +27,10 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 350 || 12 }}
     outputs:
-      shards: ${{ steps.plan.outputs.shards }}
+      shards: ${{ steps.lookup.outputs.shards || steps.plan.outputs.shards }}
+      source_run: ${{ steps.lookup.outputs.run }}
+      source_sha: ${{ steps.lookup.outputs.sha }}
+      snapshot: ${{ steps.lookup.outputs.name }}
     steps:
       - &checkout
         uses: actions/checkout@v7
@@ -62,21 +68,46 @@ jobs:
       - name: Check pinned patches
         if: inputs.full
         run: python scripts/privacy.py check
-      - &prepare
-        name: Prepare disposable CEF host
+      - name: Look for an identical prepared tree
+        id: lookup
         if: inputs.full
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_CLEAN: ${{ inputs.clean }}
+        run: python scripts/seed_lookup.py
+      - name: Prepare disposable CEF host
+        if: inputs.full && !steps.lookup.outputs.run
         run: scripts/cef-build.sh prepare
-      - name: Configure, build shared dependencies and plan partitions
-        id: plan
-        run: bash scripts/scatter.sh seed
-      - name: Store immutable input tree
+      - name: Fetch pinned sources and generate Ninja files
+        if: '!steps.lookup.outputs.run'
+        run: bash scripts/scatter.sh configure
+      - name: Save the graph for offline scheduling tests
+        if: inputs.full && !steps.lookup.outputs.run
         uses: actions/upload-artifact@v7
         with:
-          name: seed-${{ env.SIZE }}-${{ inputs.platform }}
+          name: graph-${{ inputs.platform }}
+          path: ${{ runner.temp }}/cef-graph.zip
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+      - name: Build prerequisites and divide the work
+        id: plan
+        if: '!steps.lookup.outputs.run'
+        env:
+          SCATTER_KEY: ${{ steps.lookup.outputs.name }}
+        run: bash scripts/scatter.sh seed
+      - name: Compress the prepared tree
+        if: inputs.full && !steps.lookup.outputs.run
+        run: bash scripts/scatter.sh pack
+      - name: Store immutable input tree
+        if: '!steps.lookup.outputs.run'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.lookup.outputs.name || format('seed-sample-{0}', inputs.platform) }}
           path: ${{ runner.temp }}/cef-state/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: ${{ inputs.full && 2 || 1 }}
           overwrite: true
 
   compile:
@@ -84,6 +115,10 @@ jobs:
     name: Compile part ${{ matrix.part }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 355 || 12 }}
+    env: &identity
+      SCATTER_KEY: ${{ needs.seed.outputs.snapshot }}
+      SEED_RUN_ID: ${{ needs.seed.outputs.source_run }}
+      SEED_SHA: ${{ needs.seed.outputs.source_sha }}
     strategy:
       # Keep successful partitions available for a retry if a sibling fails.
       fail-fast: false
@@ -93,12 +128,18 @@ jobs:
       - *checkout
       - *python
       - *small
-      - *prepare
+      - &prepare
+        name: Prepare disposable CEF host
+        if: inputs.full
+        run: scripts/cef-build.sh prepare
       - &download
         name: Get immutable input tree
         uses: actions/download-artifact@v8
         with:
-          name: seed-${{ env.SIZE }}-${{ inputs.platform }}
+          name: ${{ needs.seed.outputs.snapshot || format('seed-sample-{0}', inputs.platform) }}
+          github-token: ${{ needs.seed.outputs.source_run && github.token || '' }}
+          run-id: ${{ needs.seed.outputs.source_run || github.run_id }}
+          digest-mismatch: error
           path: ${{ runner.temp }}/cef-state/
       - name: Compile assigned objects
         env:
@@ -114,7 +155,8 @@ jobs:
           overwrite: true
 
   link:
-    needs: compile
+    needs: [seed, compile]
+    env: *identity
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 355 || 12 }}
     steps:

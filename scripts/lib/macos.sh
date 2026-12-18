@@ -24,10 +24,12 @@ platform_toolchain_key() {
 }
 
 platform_prepare() {
+  local cleanup_pids="" pid
   # Spotlight would index the tens of GB that the build writes.
   sudo mdutil -a -i off > /dev/null 2>&1 || true
   select_xcode
   free_disk_mac
+  for pid in $cleanup_pids; do wait "$pid"; done
   # GNU tar and zstd pack the tree for the next job; the image has them.
   if ! command -v gtar > /dev/null || ! command -v zstd > /dev/null; then
     brew install gnu-tar zstd
@@ -48,7 +50,13 @@ select_xcode() {
       sudo rm -f "$app"
     elif [[ "$app" != "$keep" ]]; then
       echo "Deleting $app"
-      sudo rm -rf "$app"
+      if [[ ${SCATTER_FAST_START:-} == true && "$app" != "$XCODE_APP" ]]; then
+        # These bundles are independent of the selected Xcode and simulators.
+        sudo rm -rf "$app" &
+        cleanup_pids="$cleanup_pids $!"
+      else
+        sudo rm -rf "$app"
+      fi
     fi
   done
   sudo mv "$keep" "$XCODE_APP"

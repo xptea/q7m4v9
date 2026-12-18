@@ -5,6 +5,7 @@ uses the seed's original graph with those edges removed in its private copy.
 No worker's incremental state is imported or published to the baseline.
 """
 import argparse
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -40,8 +41,8 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def ninja(*args, query=False, preview=False):
-    command = [os.environ.get("NINJA_BIN", "ninja"), "-f", str(GRAPH)]
+def ninja(*args, query=False, preview=False, manifest=GRAPH):
+    command = [os.environ.get("NINJA_BIN", "ninja"), "-f", str(manifest)]
     if not query:
         command += ["-j", os.environ.get("JOBS", str(os.cpu_count() or 1))]
     if preview:
@@ -61,12 +62,12 @@ def goal(paths):
                      " ".join(map(escape, sorted(paths))) + "\n", encoding="utf8")
 
 
-def targets():
-    return {name: rule for line in ninja("-t", "targets", "all", query=True)
+def targets(manifest=GRAPH):
+    return {name: rule for line in ninja("-t", "targets", "all", query=True, manifest=manifest)
             for name, sep, rule in [line.rpartition(": ")] if sep}
 
 
-def inputs(*names):
+def inputs(*names, manifest=GRAPH):
     # Chromium 156 ships Ninja 1.12, which has no -E option. Undo the
     # shell quoting of names that include spaces before matching targets.
     def normalize(name):
@@ -75,7 +76,7 @@ def inputs(*names):
         elif name.startswith('"') and name.endswith('"'):
             name = name[1:-1]
         return name.replace("\\", "/")
-    return {normalize(n) for n in ninja("-t", "inputs", *names, query=True)}
+    return {normalize(n) for n in ninja("-t", "inputs", *names, query=True, manifest=manifest)}
 
 
 def compile_stanzas(data):
@@ -102,6 +103,16 @@ def manifests():
                 yield path
 
 
+def snapshot(dest):
+    """A portable scheduling fixture, without the SDK, sources or compiled outputs."""
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+        for path in Path(".").rglob("*.ninja"):
+            if path != GRAPH and path.is_file() and not path.is_symlink():
+                z.write(path, path.as_posix())
+        require("build.ninja" in z.namelist(), "Missing build.ninja")
+    note(f"Saved {dest.stat().st_size:,} bytes of Ninja manifests for offline inspection.")
+
+
 def select(rules, needed):
     candidates = {}
     for path in manifests():
@@ -110,6 +121,89 @@ def select(rules, needed):
                 require(name not in candidates, f"Duplicate compile edge: {name}")
                 candidates[name] = path.as_posix()
     return candidates
+
+
+def dependency_windows(lines, candidates):
+    """Find which compile layers each object can share with independent work.
+
+    Ninja's DOT output includes order-only edges and intermediate rule nodes.
+    Keep both. Each eligible object adds one to the longest chain of compiles.
+    It can run in any layer from there up to (but excluding) the first layer
+    containing a compile that needs it. All intervals include their left end.
+    """
+    edges = defaultdict(list)
+    degree = Counter()
+    objects = {}
+    for line in lines:
+        if not line.startswith('"'):
+            continue
+        fields = line.split('"', 4)
+        require(len(fields) == 5, f"Unexpected Ninja graph entry: {line[:120]}")
+        src, kind, label = fields[1:4]
+        if kind == " -> ":
+            degree.setdefault(src, 0)
+            degree[label] += 1
+            edges[src].append(label)
+        elif kind == " [label=":
+            name = label.replace("\\", "/")
+            if name in candidates:
+                objects[src] = name
+        else:
+            raise ValueError(f"Unknown Ninja graph syntax: {line[:120]}")
+    require(set(objects.values()) == set(candidates) and objects.keys() <= degree.keys(),
+            "Ninja graph did not account for all eligible objects")
+    # Topological order, independent of Ninja's traversal order.
+    order = [v for v, d in degree.items() if d == 0]
+    depth = defaultdict(int)
+    for v in order:
+        depth[v] += int(v in objects)
+        for child in edges.get(v, ()):
+            depth[child] = max(depth[child], depth[v])
+            degree[child] -= 1
+            if degree[child] == 0:
+                order.append(child)
+    require(len(order) == len(degree), "Cycle in Ninja graph")
+    last = max(depth.values(), default=0)
+    next_layer = {}
+    windows = {}
+    for v in reversed(order):
+        end = min((next_layer[c] for c in edges.get(v, ())), default=last + 1)
+        if v in objects:
+            windows[objects[v]] = (depth[v], end)
+            next_layer[v] = depth[v]
+        else:
+            next_layer[v] = end
+    return windows
+
+
+def inspect_graph(final):
+    """Read only Ninja manifests. No compiler, checkout, or generated files needed."""
+    rules = targets("build.ninja")
+    candidates = select(rules, inputs(*final, manifest="build.ninja"))
+    require(candidates, "No eligible object edges")
+    command = [os.environ.get("NINJA_BIN", "ninja"), "-t", "graph", *final]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf8") as proc:
+        windows = dependency_windows(proc.stdout, candidates)
+        require(proc.wait() == 0, "Ninja could not describe the dependency graph")
+    # Sweep all possible layers. The last one corresponds to the previous
+    # all-prerequisites-first policy. Prefer an earlier start on ties.
+    delta = Counter()
+    for start, end in windows.values():
+        delta[start] += 1
+        delta[end] -= 1
+    active = best = layer = 0
+    for i in sorted(delta):
+        active += delta[i]
+        if active > best:
+            best, layer = active, i
+    selected = {n: candidates[n] for n, (start, end) in windows.items() if start <= layer < end}
+    before = sum(end <= layer for _, end in windows.values())
+    after = len(candidates) - before - len(selected)
+    last = max(delta)
+    old = sum(end < last for _, end in windows.values())
+    note(f"Eligible objects: {len(candidates)}. Old schedule would prepare {old} first. "
+         f"Layer {layer}: {before} before workers, {len(selected)} on workers, {after} after.")
+    return rules, selected
 
 
 def check_schedule(group):
@@ -124,17 +218,18 @@ def plan(count, final):
     limit = 5 if os.getenv("PLATFORM") == "macosarm64" else 35
     require(2 <= count <= limit and final, f"Expected 2–{limit} workers and at least one target")
     require(not PLAN.exists(), "Use a fresh output directory")
-    goal([])
-    rules = targets()
-    candidates = select(rules, inputs(*final))
+    rules, candidates = inspect_graph(final)
     require(len(candidates) >= count, f"Found only {len(candidates)} eligible object edges")
-    # Evaluate exactly the generated inputs of the object closure, including
-    # order-only headers, code generators and any tools needed to run them.
+    # Only build prerequisites of the selected layer. Later objects keep their
+    # original Ninja rules, so their tools are built after the imported objects.
     goal(candidates)
     shared = (inputs("scatter_goal") & rules.keys()) - candidates.keys()
     note(f"Preparing {len(shared)} shared prerequisites for {len(candidates)} objects.")
     if shared:
         goal(shared)
+        preview = ninja("scatter_goal", preview=True)
+        steps = sum(bool(re.match(r"^\[\d+/\d+\]", line)) for line in preview)
+        note(f"Ninja dry run: {steps} preparation steps before {len(candidates)} parallel objects.")
         ninja("scatter_goal")
     # Some objects were needed to bootstrap tools. Leave them in the seed.
     pending = {n: f for n, f in candidates.items() if not Path(n).is_file()}
@@ -148,6 +243,7 @@ def plan(count, final):
     PLAN.write_text(json.dumps({
         "run": os.getenv("GITHUB_RUN_ID"), "revision": os.getenv("GITHUB_SHA"),
         "platform": os.getenv("PLATFORM"), "targets": final, "groups": groups,
+        "snapshot": os.getenv("SCATTER_KEY") or None,
         "files": {f: digest(Path(f)) for f in sorted(set(pending.values()))},
     }, sort_keys=True), encoding="utf8")
     note(f"Planned {len(pending)} objects in {count} groups: {[len(g) for g in groups]}")
@@ -155,8 +251,13 @@ def plan(count, final):
 
 def read_plan():
     p = json.loads(PLAN.read_text(encoding="utf8"))
-    for key, variable in [("run", "GITHUB_RUN_ID"), ("revision", "GITHUB_SHA"), ("platform", "PLATFORM")]:
-        require(p[key] == os.getenv(variable), f"Wrong {key} for this build")
+    identity = {"run": os.getenv("SEED_RUN_ID") or os.getenv("GITHUB_RUN_ID"),
+                "revision": os.getenv("SEED_SHA") or os.getenv("GITHUB_SHA"),
+                "platform": os.getenv("PLATFORM"), "snapshot": os.getenv("SCATTER_KEY") or None}
+    for key, value in identity.items():
+        require(p[key] == value, f"Wrong {key} for this build")
+    if os.getenv("COUNT"):
+        require(len(p["groups"]) == int(os.environ["COUNT"]), "Wrong worker count")
     names = [n for group in p["groups"] for n in group]
     require(all(OBJECT.fullmatch(n) and ".." not in n.split("/") for n in names),
             "Unsafe object path")
@@ -238,6 +339,10 @@ def link(src):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
+    report = commands.add_parser("inspect", help="Show the split without executing the build")
+    report.add_argument("targets", nargs="+")
+    bundle = commands.add_parser("snapshot", help="Save generated Ninja files for offline tests")
+    bundle.add_argument("dest", type=Path)
     seed = commands.add_parser("plan")
     seed.add_argument("count", type=int)
     seed.add_argument("targets", nargs="+")
@@ -246,7 +351,11 @@ if __name__ == "__main__":
     shard.add_argument("dest", type=Path)
     commands.add_parser("link").add_argument("src", type=Path)
     args = parser.parse_args()
-    if args.operation == "plan":
+    if args.operation == "snapshot":
+        snapshot(args.dest)
+    elif args.operation == "inspect":
+        inspect_graph(args.targets)
+    elif args.operation == "plan":
         plan(args.count, args.targets)
     elif args.operation == "worker":
         worker(args.index, args.dest)

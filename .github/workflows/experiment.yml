@@ -12,10 +12,16 @@ on:
         type: boolean
         description: Use all 40 Pro slots (disable to reserve one per OS for a baseline)
         default: true
+      clean:
+        type: boolean
+        description: Ignore matching prepared trees and run a cold start
+        default: false
 permissions:
+  actions: read
   contents: read
 concurrency:
-  group: distributed-cef-experiment
+  # A small native validation can run while a long CEF build keeps its place.
+  group: ${{ (inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')) && 'distributed-cef-experiment' || 'distributed-cef-native' }}
   cancel-in-progress: false
 jobs:
   smoke:
@@ -49,3 +55,4 @@ jobs:
       runner: ${{ matrix.runner }}
       workers: ${{ github.event_name == 'workflow_dispatch' && !inputs.exclusive && matrix.shared || matrix.workers }}
       full: true
+      clean: ${{ inputs.clean || startsWith(github.event.head_commit.message, '[cef-trial] [clean]') }}

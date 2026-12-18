@@ -21,16 +21,31 @@ PY=python
 export DEPOT_TOOLS_WIN_TOOLCHAIN=0
 
 platform_prepare() {
-  free_disk_windows
+  # Skip the expensive C: cleanup when the compiler will use a roomy D:
+  # and C: already has space for the SDK. Keep the low-disk fallback.
+  if [[ ${SCATTER_FAST_START:-} == true && -d /d ]] &&
+      enough_windows_space /c 20 && enough_windows_space /d 110; then
+    echo "Using existing free space. Skipping Windows tool cache cleanup."
+  else
+    free_disk_windows
+  fi
   use_roomiest_drive
   git config --global core.longpaths true
   if ! command -v zstd > /dev/null; then choco install zstandard -y --no-progress; fi
   ensure_visual_studio
 }
 
+enough_windows_space() {
+  df -Pk "$1" | awk -v gb="$2" 'NR == 2 { ok = ($4 >= gb * 1048576) } END { exit !ok }'
+}
+
 # Every job, since each runs on a new runner: the Windows SDK that the tree's
 # Chromium asks for.
 platform_after_checkout() {
+  if [[ -n "${sdk_pid:-}" ]]; then
+    wait "$sdk_pid" || echo "::warning::Early SDK setup failed. Retrying from the checkout."
+    sdk_pid=""
+  fi
   ensure_windows_sdk
 }
 
@@ -165,7 +180,10 @@ has_vs_libraries() {
 # Installers by version, from https://learn.microsoft.com/windows/apps/windows-sdk/downloads
 ensure_windows_sdk() {
   local kits="/c/Program Files (x86)/Windows Kits/10" version url
-  version="$(sed -n "s/^SDK_VERSION = '\(.*\)'/\1/p" "$SRC/build/vs_toolchain.py" | tr -d '\r')"
+  version="${1:-}"
+  if [[ -z "$version" ]]; then
+    version="$(sed -n "s/^SDK_VERSION = '\(.*\)'/\1/p" "$SRC/build/vs_toolchain.py" | tr -d '\r')"
+  fi
   [[ -n "$version" ]] || fail "No SDK_VERSION in build/vs_toolchain.py."
   if [[ -d "$kits/Lib/$version/um/$WINDOWS_CPU" && -f "$kits/Debuggers/$WINDOWS_CPU/dbghelp.dll" ]]; then
     echo "Windows SDK $version and its Debugging Tools: present"

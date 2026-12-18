@@ -39,7 +39,18 @@ def create(root, *, fake=False, parts=8):
         ''.join(f'int value{i}();\n' for i in range(parts)) +
         'int main() { return (' + ' + '.join(f'value{i}()' for i in range(parts)) +
         f') != {expected}; }}\n')
-    edges.append(f'build obj/main.{ext}: cxx main.cpp\n')
+    # Exercise the scheduling bottleneck on real hosts. Only main needs the
+    # stamp. Preparing the stamp upfront would build six objects on one VM.
+    prerequisite = ""
+    if not fake:
+        (root / 'ready.py').write_text(
+            "from pathlib import Path\nimport sys\n"
+            "assert all(Path(obj).stat().st_size for obj in sys.argv[1:])\n"
+            "Path('parts.ready').touch()\n")
+        edges.append(f'rule finish_parts\n  command = "{sys.executable}" ready.py $in\n')
+        edges.append('build parts.ready: finish_parts ' + ' '.join(objects[:6]) + '\n')
+        prerequisite = ' || parts.ready'
+    edges.append(f'build obj/main.{ext}: cxx main.cpp{prerequisite}\n')
     edges.append('build demo.exe: link ' + ' '.join(objects) + f' obj/main.{ext}\n')
     # A target outside the requested closure must never be built.
     edges.append(f'build obj/unrelated.{ext}: cxx nonexistent.cpp\n')

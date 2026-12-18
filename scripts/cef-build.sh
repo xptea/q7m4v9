@@ -490,9 +490,10 @@ save_objects() {
 # written: in Git Bash, zstd writing into a pipe to split took twice as long
 # (39 minutes for a checkout of Windows, against 19).
 pack() {
-  local whole="$1/$2.tar.zst" parent="$3" name="$4"
+  local whole="$1/$2.tar.zst" parent="$3" name="$4" compression=-10
+  if [[ ${SCATTER_FAST_START:-} == true ]]; then compression=-3; fi
   tar_cmd -C "$parent" --remove-files -cf - "$name" |
-    zstd -q -T0 -10 --long=27 -o "$whole"
+    zstd -q -T0 "$compression" --long=27 -o "$whole"
   split -b 1024m "$whole" "$whole.part-"
   rm "$whole"
 }
