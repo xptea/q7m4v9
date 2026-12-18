@@ -20,8 +20,8 @@ permissions:
   actions: read
   contents: read
 concurrency:
-  # A small native validation can run while a long CEF build keeps its place.
-  group: ${{ (inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')) && 'distributed-cef-experiment' || 'distributed-cef-native' }}
+  # Serialize optimized builds independently of the previous scheduler and native tests.
+  group: ${{ (inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')) && 'distributed-cef-optimized' || 'distributed-cef-native' }}
   cancel-in-progress: false
 jobs:
   smoke:
