@@ -16,6 +16,8 @@ To compare schedulers without another Chromium checkout, extract `cef-graph.zip`
 
 Worker artifacts expire after one day. If a worker fails, its siblings continue and upload their results. Rerun failed jobs within the retention window. Each job must finish individually within its timeout. A failed partition starts over. The trial does not checkpoint inside a partition or during initial prerequisite compilation.
 
+If the worker code itself needs a repair, a normal GitHub retry runs the original commit. To rebuild one platform's complete worker matrix from its saved tree, start a commit subject with `[cef-resume] windows64 RUN_ID ARTIFACT_ID SHA256` or use `macosarm64`. Supply the two numeric IDs and the 64 lowercase hex digits from the original seed artifact's digest. This path accepts only a verified snapshot from this branch, workflow and repository after scheduling or test changes. The other platform may still be in progress. It checks the source revision, snapshot identity, platform, worker count and toolchain, and stops on a mismatch without falling back to a fresh checkout. Use this for failed matrices, since it starts all partitions for that platform.
+
 For timing, compare elapsed time from each seed job's start to that platform's link completion with the baseline for the same CEF pin. Include queues, packaging and transfers. The last worker to finish determines when the linker can start. Faster compilation alone does not imply a faster release.
 
 Run `python scripts/test_scatter.py` with Python 3.11+ and Ninja on PATH or set `NINJA_BIN`. These local checks use a stand-in compiler to test graph handling and rejection of bad worker output. The hosted tests use Clang.

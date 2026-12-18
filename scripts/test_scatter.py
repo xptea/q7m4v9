@@ -56,6 +56,26 @@ class SeedReuse(unittest.TestCase):
             with self.subTest(field=field), patch.dict(data, {field: value}):
                 self.assertIsNone(lookup.find("key", self.get))
 
+    def test_pinned_recovery_while_other_platform_runs(self):
+        subject = "[cef-resume] macosarm64 33 77 " + "a" * 64
+        self.item.update(id=77, digest="sha256:" + "a" * 64, name="seed-cef-macosarm64-" + "d" * 64)
+        self.run["status"] = "in_progress"
+        source = {"artifacts/77": self.item, "runs/33": self.run}
+        changes = {"status": "ahead", "files": [{"filename": "scripts/scatter.py", "status": "modified"}]}
+        def check():
+            return lookup.pinned(subject, source.__getitem__, lambda _: changes)
+        with patch.dict(os.environ, GITHUB_SHA="e" * 40):
+            self.assertEqual(check(), (self.item["name"], (33, self.run["head_sha"])))
+            for data, field, value in [
+                (self.item, "expired", True), (self.item, "digest", "sha256:" + "c" * 64),
+                (self.item, "name", "seed-cef-windows64-" + "d" * 64),
+                (self.run, "event", "pull_request"), (self.run, "path", "other.yml"),
+                (self.metadata, "head_repository_id", 321), (self.run, "head_sha", "c"*40),
+                (changes, "files", [{"filename": "CEF_COMMIT", "status": "modified"}]),
+            ]:
+                with self.subTest(field=field), patch.dict(data, {field: value}), self.assertRaises(ValueError):
+                    check()
+
     def test_reuse_requires_correct_plan_identity(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
             fixture["create"](Path.cwd(), fake=True)
@@ -69,6 +89,31 @@ class SeedReuse(unittest.TestCase):
 
 
 class Schedule(unittest.TestCase):
+    def test_restored_compiles_are_checked_by_name(self):
+        group = ["obj/a.obj", "obj/b.obj"]
+        preview = ["[1/4] ACTION //gen", "[2/4] CXX_MODULE obj/lib.pcm",
+                   "[3/4] CXX obj\\a.obj", "[4/4] CC obj/b.obj"]
+        scatter.verify_schedule(group, preview, restored=True)
+        for bad in [preview[:-1], preview + [preview[-1]], preview[:-1] + ["[4/4] CC obj/other.obj"],
+                    preview + ["[0/5] Regenerating ninja files"]]:
+            with self.assertRaises(ValueError):
+                scatter.verify_schedule(group, bad, restored=True)
+        with self.assertRaises(ValueError):
+            scatter.verify_schedule(group, preview, restored=False)
+
+    def test_restored_generator_never_runs(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            fixture["create"](Path.cwd(), fake=True)
+            scatter.plan(2, ["check"])
+            root = Path("build.ninja")
+            original = root.read_bytes()
+            root.write_bytes(b"rule gn\n  command = exit 1\n  description = Regenerating ninja files\n"
+                             b"build build.ninja.stamp: gn\n  generator = 1\n  depfile = build.ninja.d\n"
+                             b"build build.ninja: phony build.ninja.stamp\n  generator = 1\n" + original)
+            scatter.worker(0, Path("parts"))
+            self.assertNotIn(b"build build.ninja.stamp:", root.read_bytes())
+            self.assertTrue(root.read_bytes().endswith(original))
+
     def test_replay_without_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

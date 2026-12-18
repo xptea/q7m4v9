@@ -206,12 +206,59 @@ def inspect_graph(final):
     return rules, selected
 
 
-def check_schedule(group):
+def freeze_generation():
+    """Keep GN from replacing a verified graph on a freshly unpacked VM.
+
+    The archive restores the source and outputs, but external SDK timestamps
+    belong to the new host. This graph has already been generated and checked.
+    Remove only GN's self-regeneration edges in this private worker or linker.
+    All actual build dependencies, including generated headers, remain intact.
+    """
+    path = Path("build.ninja")
+    original = path.read_bytes()
+    if b"build build.ninja.stamp: gn" not in original:
+        return
+    data = original
+    for declaration in (b"build build.ninja.stamp: gn", b"build build.ninja: phony build.ninja.stamp"):
+        pattern = rb"(?m)^" + re.escape(declaration) + rb"\r?\n(?:[ \t]+[^\n]*\n)*"
+        data, count = re.subn(pattern, b"", data)
+        require(count == 1, f"Unrecognized GN regeneration edge: {declaration!r}")
+    path.write_bytes(data)
+    note("Using the prepared GN configuration on this runner.")
+
+
+def verify_schedule(group, preview, *, restored):
+    # The included GN rules use these exact descriptions on both platforms.
+    # Count object outputs, not the number of auxiliary commands run by Ninja.
+    outputs, auxiliary = [], []
+    for line in preview:
+        row = re.match(r"^\[\d+/\d+\]\s+(.*)", line)
+        if not row:
+            continue
+        action = row[1]
+        obj = re.fullmatch(r"(?:CC|CXX|OBJC|OBJCXX) (.+)", action)
+        if obj:
+            outputs.append(obj[1].replace("\\", "/"))
+        else:
+            auxiliary.append(action)
+    missing, unexpected = set(group) - set(outputs), set(outputs) - set(group)
+    require(not missing and not unexpected and len(outputs) == len(group),
+            f"Expected {len(group)} assigned objects, saw {len(outputs)}. "
+            f"Missing: {sorted(missing)[:4]}, unexpected: {sorted(unexpected)[:4]}. "
+            f"Other actions: {auxiliary[:6]}")
+    if auxiliary:
+        # Allow incidental local generation after restore, never extra compiles
+        # or a new GN configuration. Preparation must be clean before sharing.
+        require(restored and all(a.startswith(("ACTION ", "ACTION_FOREACH ", "COPY ",
+                                               "STAMP ", "CXX_MODULE ")) for a in auxiliary),
+                f"Unexpected work before compilation: {auxiliary[:10]}")
+        note(f"Ninja needs {len(auxiliary)} local prerequisite steps: {auxiliary[:6]}")
+
+
+def check_schedule(group, *, restored=False):
     goal(group)
     preview = ninja("scatter_goal", preview=True)
-    actions = sum(bool(re.match(r"^\[\d+/\d+\]", line)) for line in preview)
-    require(actions == len(group), f"Expected {len(group)} compile steps, got {actions}. "
-            f"Check shared dependencies and timestamps. First steps: {preview[:4]}")
+    verify_schedule(group, preview, restored=restored)
 
 
 def plan(count, final):
@@ -271,7 +318,9 @@ def worker(index, dest):
     p = read_plan()
     require(0 <= index < len(p["groups"]), "Invalid worker number")
     group = p["groups"][index]
-    check_schedule(group)
+    freeze_generation()
+    check_schedule(group, restored=True)
+    note(f"Worker {index} verified all {len(group)} assigned outputs. Starting compilation.")
     start = time.monotonic()
     ninja("scatter_goal")
     duration = round(time.monotonic() - start, 2)
@@ -312,6 +361,7 @@ def collect(p, src):
 
 def link(src):
     p = read_plan()
+    freeze_generation()
     collect(p, src)
     imported = {name for group in p["groups"] for name in group}
     remaining = imported.copy()

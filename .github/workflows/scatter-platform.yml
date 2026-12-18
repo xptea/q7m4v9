@@ -7,6 +7,7 @@ on:
       workers: {type: number, required: true}
       full: {type: boolean, required: true}
       clean: {type: boolean, default: false}
+      resume: {type: boolean, default: false}
 
 permissions:
   actions: read
@@ -23,7 +24,7 @@ env:
 
 jobs:
   seed:
-    name: Prepare for ${{ inputs.workers }} workers
+    name: ${{ inputs.resume && 'Verify snapshot for' || 'Prepare for' }} ${{ inputs.workers }} workers
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 350 || 12 }}
     outputs:
@@ -74,7 +75,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE_CLEAN: ${{ inputs.clean }}
+          RESUME_ONLY: ${{ inputs.resume }}
         run: python scripts/seed_lookup.py
+      - name: Require a verified snapshot for recovery
+        if: inputs.resume && !steps.lookup.outputs.run
+        run: exit 1
       - name: Prepare disposable CEF host
         if: inputs.full && !steps.lookup.outputs.run
         run: scripts/cef-build.sh prepare

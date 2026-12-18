@@ -21,7 +21,11 @@ permissions:
   contents: read
 concurrency:
   # Serialize optimized builds independently of the previous scheduler and native tests.
-  group: ${{ (inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')) && 'distributed-cef-optimized' || 'distributed-cef-native' }}
+  group: >-
+    ${{ startsWith(github.event.head_commit.message, '[cef-resume] windows64 ') && 'resume-windows64'
+    || startsWith(github.event.head_commit.message, '[cef-resume] macosarm64 ') && 'resume-macosarm64'
+    || (inputs.build_cef || startsWith(github.event.head_commit.message, '[cef-trial] ')) && 'distributed-cef-optimized'
+    || 'distributed-cef-native' }}
   cancel-in-progress: false
 jobs:
   smoke:
@@ -56,3 +60,15 @@ jobs:
       workers: ${{ github.event_name == 'workflow_dispatch' && !inputs.exclusive && matrix.shared || matrix.workers }}
       full: true
       clean: ${{ inputs.clean || startsWith(github.event.head_commit.message, '[cef-trial] [clean]') }}
+
+  resume:
+    name: Resume CEF from a verified snapshot
+    needs: smoke
+    if: startsWith(github.event.head_commit.message, '[cef-resume] ')
+    uses: ./.github/workflows/scatter-platform.yml
+    with:
+      platform: ${{ startsWith(github.event.head_commit.message, '[cef-resume] windows64 ') && 'windows64' || 'macosarm64' }}
+      runner: ${{ startsWith(github.event.head_commit.message, '[cef-resume] windows64 ') && 'windows-2025' || 'xcode-27' }}
+      workers: ${{ startsWith(github.event.head_commit.message, '[cef-resume] windows64 ') && 35 || 5 }}
+      full: true
+      resume: true

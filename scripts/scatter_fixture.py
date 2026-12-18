@@ -19,7 +19,7 @@ def create(root, *, fake=False, parts=8):
     dep = '' if fake else '  depfile = $out.d\n  deps = gcc\n'
     (root / 'build.ninja').write_text(
         f'rule gen\n  command = "{sys.executable}" gen.py\n'
-        f'rule cxx\n  command = {compile_cmd}\n{dep}'
+        f'rule cxx\n  command = {compile_cmd}\n  description = CXX $out\n{dep}'
         f'rule link\n  command = {link_cmd}\n'
         'build generated.h: gen gen.py\n'
         'subninja obj/objects.ninja\n'
