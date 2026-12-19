@@ -1,0 +1,94 @@
+--- a/cef/libcef/browser/chrome/chrome_browser_host_impl.cc
++++ b/cef/libcef/browser/chrome/chrome_browser_host_impl.cc
+@@ -23,6 +23,66 @@
+ #include "chrome/browser/ui/views/frame/contents_web_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/views/win/hwnd_util.h"
++#include "url/gurl.h"
++
++// Private Windows ABI for the Void host. Only the native shell can request
++// an action. No renderer binding, network endpoint or CEF struct changes.
++// Operations 0/1 dispatch a real toolbar/menu click, 2 only queries its popup.
++extern "C" __declspec(dllexport) uintptr_t void_cef_extension_action_v1(
++    int browser_id, const char* extension_id, int operation) {
++  if (!CEF_CURRENTLY_ON_UIT() || browser_id <= 0 || !extension_id ||
++      operation < 0 || operation > 2) {
++    return 0;
++  }
++  const std::string id(extension_id);
++  if (id.size() != 32 || id.find_first_not_of("abcdefghijklmnop") !=
++                             std::string::npos) {
++    return 0;
++  }
++  auto host = CefBrowserHostBase::GetBrowserForBrowserId(browser_id);
++  if (!host || !host->IsChromeStyle()) {
++    return 0;
++  }
++  auto* contents = host->GetWebContents();
++  auto* browser = ChromeBrowserHostImpl::FromBaseChecked(host)->browser();
++  if (!browser || !contents || contents->IsBeingDestroyed() ||
++      !contents->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() ||
++      browser->tab_strip_model()->GetActiveWebContents() != contents) {
++    return 0;
++  }
++
++  auto* container = ExtensionsContainer::From(*browser);
++  if (!container) {
++    return 0;
++  }
++  auto* active = container->GetActiveWebContents();
++  if (active && active != contents) {
++    return 0;
++  }
++  auto* action = container->GetActionForId(id);
++  if (!action) {
++    return 0;
++  }
++  if (operation == 2) {
++    if (!action->IsShowingPopup()) {
++      return 0;
++    }
++    auto view = action->GetPopupNativeView();
++    return view ? reinterpret_cast<uintptr_t>(views::HWNDForNativeView(view))
++                : 0;
++  }
++  if (!action->IsEnabled(contents)) {
++    return 0;
++  }
++  using Source = ToolbarActionViewModel::InvocationSource;
++  action->ExecuteUserAction(operation == 0 ? Source::kToolbarButton
++                                           : Source::kMenuEntry);
++  return 1;
++}
+
+ // static
+ CefRefPtr<ChromeBrowserHostImpl> ChromeBrowserHostImpl::Create(
+--- a/chrome/browser/ui/extensions/extension_install_ui_desktop.cc
++++ b/chrome/browser/ui/extensions/extension_install_ui_desktop.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+
+ #include "base/check.h"
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/scoped_observation.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -130,6 +131,14 @@
+     return;
+   }
+
++  // Void displays newly installed extensions in its own toolbar. Do not
++  // create an unrelated full Chrome window just for the success bubble.
++  // Installation, consent, validation and failure UI remain Chrome-owned.
++  if (!extension->is_app() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("void-engine")) {
++    return;
++  }
++
+   // Extensions aren't enabled by default in incognito so we confirm
+   // the install in a normal window.
+   Profile* current_profile = profile()->GetOriginalProfile();

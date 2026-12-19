@@ -19,7 +19,7 @@ def identity():
         "CEF_COMMIT", "CEF_VERSION", "platforms.json", WORKFLOW, ".github/workflows/scatter-platform.yml",
     )]
     files.extend((root / "privacy").rglob("*"))
-    for suffix in ("*.py", "*.sh"):
+    for suffix in ("*.py", "*.sh", "*.patch"):
         files.extend((root / "scripts").rglob(suffix))
     config = [os.environ.get(k, "") for k in (
         "PLATFORM", "COUNT", "CEF_PGO", "GN_DEFINES_EXTRA", "XCODE_VERSION",

@@ -253,6 +253,11 @@ fetch() {
   (cd "$SRC/cef" && env GN_DEFINES="$(gn_defines)" GN_OUT_CONFIGS="$OUT_CONFIG" \
     "$ARCH_ENV=1" "$PY" tools/gclient_hook.py)
   cat "$OUT/args.gn"
+  if [[ "$PLATFORM" == windows64 ]]; then
+    # Apply after CEF's own patches. Only existing compilation units change.
+    git -C "$SRC" apply --check --whitespace=error "$ROOT/scripts/void-actions.patch"
+    git -C "$SRC" apply --whitespace=error "$ROOT/scripts/void-actions.patch"
+  fi
   "$PY" "$ROOT/scripts/privacy.py" verify --src "$SRC" --version "$CHROMIUM_VERSION"
   for key in google_api_key google_default_client_id google_default_client_secret; do
     grep -Eq "^ *$key *= *\"\" *$" "$OUT/args.gn" || fail "Nonempty or missing $key"
@@ -433,6 +438,9 @@ check_codecs() {
 # built with.
 distrib() {
   export DEPOT_TOOLS_UPDATE=0
+  if [[ "$PLATFORM" == windows64 ]]; then
+    "$PY" "$ROOT/scripts/check_actions.py" "$OUT/libcef.dll"
+  fi
   local out="$WORK/distrib"
   rm -rf "$out" "$DIST_DIR"
   mkdir -p "$out" "$DIST_DIR"
