@@ -112,15 +112,15 @@ jobs:
           path: ${{ runner.temp }}/cef-state/
           if-no-files-found: error
           compression-level: 0
-          retention-days: ${{ inputs.full && 2 || 1 }}
+          retention-days: ${{ inputs.full && 7 || 1 }}
           overwrite: true
 
   compile:
     needs: seed
-    name: Compile part ${{ matrix.part }}
+    name: Compile part ${{ matrix.part }} on ${{ inputs.platform }}${{ matrix.part == 0 && ' and link' || '' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.full && 355 || 12 }}
-    env: &identity
+    env:
       SCATTER_KEY: ${{ needs.seed.outputs.snapshot }}
       SEED_RUN_ID: ${{ needs.seed.outputs.source_run }}
       SEED_SHA: ${{ needs.seed.outputs.source_sha }}
@@ -133,12 +133,10 @@ jobs:
       - *checkout
       - *python
       - *small
-      - &prepare
-        name: Prepare disposable CEF host
+      - name: Prepare disposable CEF host
         if: inputs.full
         run: scripts/cef-build.sh prepare
-      - &download
-        name: Get immutable input tree
+      - name: Get immutable input tree
         uses: actions/download-artifact@v8
         with:
           name: ${{ needs.seed.outputs.snapshot || format('seed-sample-{0}', inputs.platform) }}
@@ -151,6 +149,7 @@ jobs:
           PART: ${{ matrix.part }}
         run: bash scripts/scatter.sh worker
       - uses: actions/upload-artifact@v7
+        if: matrix.part != 0
         with:
           name: objects-${{ env.SIZE }}-${{ inputs.platform }}-${{ matrix.part }}
           path: ${{ runner.temp }}/scatter-parts/
@@ -159,28 +158,25 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  link:
-    needs: [seed, compile]
-    env: *identity
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.full && 355 || 12 }}
-    steps:
-      - *checkout
-      - *python
-      - *small
-      - *prepare
-      - *download
-      - name: Restore before downloading objects to reduce peak disk use
-        run: bash scripts/scatter.sh restore
+      # Part zero keeps its verified checkout and object files. No second
+      # machine, SDK setup, snapshot download or extraction before linking.
+      - name: Wait for the other partitions of this run
+        if: matrix.part == 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/wait_parts.py
       - uses: actions/download-artifact@v8
+        if: matrix.part == 0
         with:
           pattern: objects-${{ env.SIZE }}-${{ inputs.platform }}-*
           merge-multiple: true
+          digest-mismatch: error
           path: ${{ runner.temp }}/scatter-parts/
       - name: Verify every object, link and test
-        run: bash scripts/scatter.sh link
+        if: matrix.part == 0
+        run: bash scripts/scatter.sh link-local
       - name: Save experimental distribution
-        if: inputs.full
+        if: inputs.full && matrix.part == 0
         uses: actions/upload-artifact@v7
         with:
           name: trial-build-${{ inputs.platform }}

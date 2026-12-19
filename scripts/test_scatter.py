@@ -1,5 +1,6 @@
 import contextlib
 import datetime as dt
+import json
 import os
 from pathlib import Path
 import runpy
@@ -14,6 +15,7 @@ here = Path(__file__).resolve().parent
 scatter = types.SimpleNamespace(**runpy.run_path(str(here / "scatter.py")))
 fixture = runpy.run_path(str(here / "scatter_fixture.py"))
 lookup = types.SimpleNamespace(**runpy.run_path(str(here / "seed_lookup.py")))
+uploads = types.SimpleNamespace(**runpy.run_path(str(here / "wait_parts.py")))
 
 
 class SeedReuse(unittest.TestCase):
@@ -46,6 +48,8 @@ class SeedReuse(unittest.TestCase):
     def test_source_validation(self):
         self.assertEqual(lookup.find("key", self.get), (33, "a" * 40))
         self.assertIsNone(lookup.find("other", self.get))
+        self.assertIsNone(lookup.find("key", self.get, expected_digest="sha256:" + "c" * 64))
+        self.assertEqual(lookup.compatible("key", self.get), ("key", (33, "a" * 40)))
         for data, field, value in [
             (self.item, "expired", True), (self.item, "expires_at", "2020-01-01T00:00:00Z"),
             (self.metadata, "id", 88), (self.metadata, "head_repository_id", 456),
@@ -55,6 +59,41 @@ class SeedReuse(unittest.TestCase):
         ]:
             with self.subTest(field=field), patch.dict(data, {field: value}):
                 self.assertIsNone(lookup.find("key", self.get))
+
+    def test_cache_tracks_build_inputs_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(here, root / "scripts")
+            for name in ("CEF_COMMIT", "CEF_VERSION", "platforms.json"):
+                shutil.copyfile(here.parent / name, root / name)
+            key = lookup.identity(root)
+            for edit in ("test_scatter.py", "wait_parts.py", "void-actions.patch", "lib/windows.sh"):
+                (root / "scripts" / edit).write_text("updated")
+                self.assertEqual(key, lookup.identity(root))
+            (root / "scripts/lib/macos.sh").write_text("updated")
+            self.assertNotEqual(key, lookup.identity(root))
+
+    def test_same_run_uploads(self):
+        def page(path):
+            self.assertTrue(path.startswith("runs/88/artifacts?"))
+            if path.endswith("page=1"):
+                return {"artifacts": [{"name": "unrelated", "expired": False, "size_in_bytes": 1}]*100}
+            return {"artifacts": [
+                {"name": "objects-cef-windows64-1", "expired": False, "size_in_bytes": 42},
+                {"name": "objects-cef-windows64-2", "expired": True, "size_in_bytes": 42},
+                {"name": "objects-cef-macosarm64-2", "expired": False, "size_in_bytes": 42},
+                {"name": "objects-sample-windows64-2", "expired": False, "size_in_bytes": 42},
+            ]}
+        self.assertEqual(uploads.outstanding(page, 88, "windows64", "cef", 3), {"objects-cef-windows64-2"})
+        uploads.wait(page, 88, "windows64", "cef", 2)
+
+    def test_failed_sibling_stops_wait(self):
+        def page(path):
+            if "/jobs?" in path:
+                return {"jobs": [{"name": "smoke / Compile part 1 on windows64", "conclusion": "failure"}]}
+            return {"artifacts": []}
+        with self.assertRaisesRegex(RuntimeError, "failed job"):
+            uploads.wait(page, 88, "windows64", "sample", 2)
 
     def test_pinned_recovery_while_other_platform_runs(self):
         subject = "[cef-resume] macosarm64 33 77 " + "a" * 64
@@ -202,8 +241,8 @@ class ProCapacity(unittest.TestCase):
                 for i in range(count):
                     with contextlib.chdir(shutil.copytree(seed, root / str(i))):
                         scatter.worker(i, results)
-                with contextlib.chdir(seed):
-                    scatter.link(results)
+                with contextlib.chdir(root / "0"):
+                    scatter.link(results, local=0)
                     self.assertTrue(Path("demo.exe").exists())
 
 
@@ -229,6 +268,55 @@ class Handoff(unittest.TestCase):
             scatter.link(self.results)
             self.assertTrue(Path("demo.exe").exists())
             self.assertEqual(len(list(Path("obj").glob("*.o*"))), 9)
+
+    def test_link_from_first_worker(self):
+        with contextlib.chdir(self.root / "0"):
+            scatter.link(self.results, local=0)
+            self.assertTrue(Path("demo.exe").exists())
+
+    def test_bad_local_object(self):
+        with contextlib.chdir(self.root / "0"):
+            Path(scatter.read_plan()["groups"][0][0]).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Changed local object"):
+                scatter.link(self.results, local=0)
+
+    def test_late_patch(self):
+        with patch.dict(os.environ, PLATFORM="windows64"):
+            # Use a self-contained out/Release layout like the real SDK.
+            engine = self.root / "checkout"
+            work = engine / "out/Release"
+            shutil.copytree(self.seed, work)
+            patch_file = engine / "edits.patch"
+            edits = ""
+            for source, obj in scatter.ACTION_UNITS.items():
+                target = engine / source
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"original\n")
+                manifest = (work / obj).parent.with_suffix(".ninja")
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text(f"build {obj}: cxx ../../{source} | generated.h\n")
+                edits += f"--- a/{source}\n+++ b/{source}\n@@ -1 +1 @@\n-original\n+edited\n"
+            with contextlib.chdir(work):
+                p = json.loads(scatter.PLAN.read_text())
+                p["platform"] = "windows64"
+                scatter.PLAN.write_text(json.dumps(p))
+                patch_file.write_bytes(edits.replace(".cc", ".h").encode())
+                with self.assertRaisesRegex(ValueError, "Unexpected action patch"):
+                    scatter.patch_actions(patch_file)
+                patch_file.write_bytes(edits.encode())
+                Path(obj).parent.mkdir(parents=True, exist_ok=True)
+                Path(obj).touch()
+                with self.assertRaisesRegex(ValueError, "already compiled"):
+                    scatter.patch_actions(patch_file)
+                Path(obj).unlink()
+                scatter.patch_actions(patch_file)
+                self.assertEqual(target.read_bytes(), b"edited\n")
+                self.assertEqual(scatter.read_plan()["action_sources"][source], scatter.digest(target))
+                with patch.dict(os.environ, SEED_SHA="0c592d3905ad2c67a26298c96b4c63b38db8de2d"):
+                    p["revision"] = os.environ["SEED_SHA"]
+                    scatter.PLAN.write_text(json.dumps(p))
+                    scatter.patch_actions(patch_file)
+                    self.assertEqual(target.read_bytes(), b"edited\n")
 
     def test_missing(self):
         (self.results / 'part-1.zip').unlink()

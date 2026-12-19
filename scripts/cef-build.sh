@@ -256,7 +256,11 @@ fetch() {
   if [[ "$PLATFORM" == windows64 ]]; then
     # Apply after CEF's own patches. Only existing compilation units change.
     git -C "$SRC" apply --check --whitespace=error "$ROOT/scripts/void-actions.patch"
-    git -C "$SRC" apply --whitespace=error "$ROOT/scripts/void-actions.patch"
+    # The shared tree stays pristine. Distributed workers apply this after
+    # verifying neither translation unit has been compiled during bootstrap.
+    if [[ ${SCATTER_FAST_START:-} != true ]]; then
+      git -C "$SRC" apply --whitespace=error "$ROOT/scripts/void-actions.patch"
+    fi
   fi
   "$PY" "$ROOT/scripts/privacy.py" verify --src "$SRC" --version "$CHROMIUM_VERSION"
   for key in google_api_key google_default_client_id google_default_client_secret; do
@@ -499,7 +503,18 @@ save_objects() {
 # (39 minutes for a checkout of Windows, against 19).
 pack() {
   local whole="$1/$2.tar.zst" parent="$3" name="$4" compression=-10
-  if [[ ${SCATTER_FAST_START:-} == true ]]; then compression=-3; fi
+  if [[ ${SCATTER_FAST_START:-} == true && "$2" == cef ]]; then
+    # Disposable runners discard the checkout after this step. On roomy
+    # disks skip millions of per-file unlinks. Avoid splitting and rejoining
+    # a multi-GB archive on every single worker.
+    local -a cleanup=(--remove-files)
+    if df -Pk "$1" | awk 'NR == 2 && $4 >= 33554432 {ok=1} END {exit !ok}'; then
+      cleanup=()
+    fi
+    tar_cmd -C "$parent" "${cleanup[@]}" -cf - "$name" |
+      zstd -q -T0 -1 --long=27 -o "$whole.part-aa"
+    return
+  fi
   tar_cmd -C "$parent" --remove-files -cf - "$name" |
     zstd -q -T0 "$compression" --long=27 -o "$whole"
   split -b 1024m "$whole" "$whole.part-"
@@ -516,10 +531,15 @@ unpack() {
   # The parts joined into one file, which zstd reads: through a pipe from cat,
   # Git Bash took twice as long to unpack (16 minutes against 8 on Windows).
   rm -f "$whole"
-  for part in "$whole".part-*; do
-    cat "$part" >> "$whole" || return 1
-    rm "$part"
-  done
+  local -a chunks=("$whole".part-*)
+  if (( ${#chunks[@]} == 1 )); then
+    mv "${chunks[0]}" "$whole" || return 1
+  else
+    for part in "${chunks[@]}"; do
+      cat "$part" >> "$whole" || return 1
+      rm "$part"
+    done
+  fi
   zstd -d -q --long=27 -c "$whole" | tar_cmd -C "$dest" -xf - 2> "$errors" || rc=$?
   rm -f "$whole"
   cat "$errors" >&2

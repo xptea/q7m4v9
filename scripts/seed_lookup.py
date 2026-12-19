@@ -12,20 +12,25 @@ BRANCH = "experimental/distributed-cef"
 WORKFLOW = ".github/workflows/experiment.yml"
 
 
-def identity():
-    # Hash the files as checked out, including any platform-specific line endings.
-    root = Path(__file__).resolve().parent.parent
+def identity(root=None):
+    # Version the prepared-tree format independently of scheduling, smoke
+    # tests, packaging and action patches applied *after* restoration.
+    root = root or Path(__file__).resolve().parent.parent
+    platform = os.environ["PLATFORM"]
+    family = {"windows64": "windows", "macosarm64": "macos"}[platform]
     files = [root / name for name in (
-        "CEF_COMMIT", "CEF_VERSION", "platforms.json", WORKFLOW, ".github/workflows/scatter-platform.yml",
+        "CEF_COMMIT", "CEF_VERSION", "platforms.json",
+        "scripts/cef-build.sh", "scripts/scatter.sh", "scripts/privacy.py",
+        "scripts/source-times.py", f"scripts/lib/{family}.sh", f"scripts/platforms/{platform}.sh",
     )]
     files.extend((root / "privacy").rglob("*"))
-    for suffix in ("*.py", "*.sh", "*.patch"):
-        files.extend((root / "scripts").rglob(suffix))
+    files.extend(p for p in (root / "scripts").rglob("*.patch")
+                 if p != root / "scripts/void-actions.patch")
     config = [os.environ.get(k, "") for k in (
         "PLATFORM", "COUNT", "CEF_PGO", "GN_DEFINES_EXTRA", "XCODE_VERSION",
         "ImageOS", "ImageVersion", "RUNNER_ARCH", "RUNNER_OS",
     )]
-    key = hashlib.sha256(json.dumps(config).encode())
+    key = hashlib.sha256(b"scatter-seed-v2\0" + json.dumps(config).encode())
     for path in sorted(p for p in files if p.is_file()):
         key.update(path.relative_to(root).as_posix().encode() + b"\0")
         key.update(hashlib.sha256(path.read_bytes()).digest())
@@ -81,13 +86,15 @@ def pinned(subject, get=request, compare=repo_request):
     return item["name"], (source, run["head_sha"])
 
 
-def find(name, get=request):
+def find(name, get=request, *, expected_digest=None):
     if os.environ["GITHUB_REF"] != "refs/heads/" + BRANCH:
         return None
     repo = int(os.environ["GITHUB_REPOSITORY_ID"])
-    # Leave room for a full worker timeout, linking and retries.
-    cutoff = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=14)
+    # Link now shares the 355 minute worker timeout. Allow queueing time too.
+    cutoff = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=8)
     for item in get(f"artifacts?name={name}&per_page=10")["artifacts"]:
+        if expected_digest and item.get("digest") != expected_digest:
+            continue
         if (item["name"] != name or item["expired"] or
                 dt.datetime.fromisoformat(item["expires_at"]) < cutoff):
             continue
@@ -106,6 +113,34 @@ def find(name, get=request):
     return None
 
 
+def compatible(name, get=request):
+    current = find(name, get)
+    if current:
+        return name, current
+    # One-time migration from the two audited 156 snapshots. Keys on the
+    # left pin the complete new recipe AND image. Never alias a later pin,
+    # modified SDK, different runner or arbitrary old run. These expire Dec 21.
+    legacy = {
+        "seed-cef-windows64-3329164ef87ac2adaaf320ac42a5d002786f9cc13e7fa7bdc8d6ffe1542582d5": (
+            "seed-cef-windows64-9ad8dd770771bfdcb575a7a2e87817d745a4d8134196637b47bf35fbe01d0cea",
+            "sha256:1e6f0455f1470fb6604a6205dcc8386cea1cd5bde67e4bb84fd01ea8d398cfba",
+            50435575088, "0c592d3905ad2c67a26298c96b4c63b38db8de2d"),
+        "seed-cef-macosarm64-c5b99d9836c4a1ae7f62cbd2f0aa16a5d60ee8031a269e1c8ba7e314e413a5fb": (
+            "seed-cef-macosarm64-3e27c32056b2988046d68648107b0c79de5843303ea5ab048ed4eafb8cc496f6",
+            "sha256:e4afc785c8a3b04da2af5d9d9bfb938001a2145b2a7d70104652ce999b8e7ba7",
+            50193737521, "4607e5fe8c77f39f2da52b8a9ee74aaa70c80f94"),
+    }
+    if name in legacy:
+        old, checksum, run, revision = legacy[name]
+        if run == 50435575088 and hashlib.sha256(
+                Path(__file__).with_name("void-actions.patch").read_bytes()).hexdigest() != (
+                "cb90631ef8b3599c48bdbfceee2141a31db10de37b8e3a50777a2404935bbfbc"):
+            return name, None
+        if find(old, get, expected_digest=checksum) == (run, revision):
+            return old, (run, revision)
+    return name, None
+
+
 def main():
     name = identity()
     result = None
@@ -114,7 +149,7 @@ def main():
         name, result = pinned(event["head_commit"]["message"].splitlines()[0], request, repo_request)
     elif os.environ.get("ImageVersion") and os.environ.get("FORCE_CLEAN") != "true":
         try:
-            result = find(name)
+            name, result = compatible(name)
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"::warning::Could not check for an existing snapshot ({type(error).__name__}).")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:

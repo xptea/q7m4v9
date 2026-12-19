@@ -75,14 +75,21 @@ case "$1" in
   worker)
     restore_seed
     export DEPOT_TOOLS_UPDATE=0
+    if [[ "$SIZE" == cef && "$PLATFORM" == windows64 ]]; then
+      scatter patch-actions "$ROOT/scripts/void-actions.patch"
+    fi
     scatter worker "$PART" "$PARTS"
     ;;
   restore)
     restore_seed
     ;;
-  link)
+  link|link-local)
     export DEPOT_TOOLS_UPDATE=0
-    scatter link "$PARTS"
+    if [[ "$1" == link-local ]]; then
+      scatter link "$PARTS" --local 0
+    else
+      scatter link "$PARTS"
+    fi
     if [[ "$SIZE" == cef ]]; then
       check_codecs
       distrib

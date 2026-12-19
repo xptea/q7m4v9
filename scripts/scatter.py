@@ -314,9 +314,46 @@ def read_plan():
     return p
 
 
+ACTION_UNITS = {
+    "cef/libcef/browser/chrome/chrome_browser_host_impl.cc":
+        "obj/cef/libcef_static/chrome_browser_host_impl.obj",
+    "chrome/browser/ui/extensions/extension_install_ui_desktop.cc":
+        "obj/chrome/browser/ui/extensions/impl/extension_install_ui_desktop.obj",
+}
+
+
+def patch_actions(patch):
+    """Apply only the two Windows sources outside the prepared object set."""
+    p = read_plan()
+    require(p["platform"] == "windows64", "Unexpected action patch platform")
+    root = Path.cwd().parent.parent
+    command = ["git", "-C", str(root), "-c", "core.autocrlf=false", "apply", "--whitespace=error"]
+    stats = subprocess.check_output(command + ["--numstat", "-z", str(patch)]).decode()
+    paths = [entry.split("\t", 2)[2] for entry in stats.split("\0") if entry]
+    require(sorted(paths) == sorted(ACTION_UNITS), "Unexpected action patch inputs")
+    for source, obj in ACTION_UNITS.items():
+        output = Path(obj)
+        manifest = output.parent.with_suffix(".ninja")
+        require(not output.exists() and
+                f"build {obj}: cxx ../../{source} " in manifest.read_text(encoding="utf8"),
+                f"Action source is missing or already compiled: {source}")
+    # The authenticated pre-v2 Windows snapshot already includes this patch.
+    if p["revision"] == "0c592d3905ad2c67a26298c96b4c63b38db8de2d":
+        subprocess.run(command + ["--reverse", "--check", str(patch)], check=True)
+    else:
+        subprocess.run(command + ["--check", str(patch)], check=True)
+        subprocess.run(command + [str(patch)], check=True)
+    # Bind the worker outputs to the patched source bytes as well as the
+    # immutable original plan. A different edit cannot be linked by mistake.
+    p["action_sources"] = {source: digest(root / source) for source in paths}
+    PLAN.write_text(json.dumps(p, sort_keys=True), encoding="utf8")
+
+
 def worker(index, dest):
     p = read_plan()
     require(0 <= index < len(p["groups"]), "Invalid worker number")
+    if os.getenv("SIZE") == "cef" and p["platform"] == "windows64":
+        require(p.get("action_sources"), "Missing Windows action patch")
     group = p["groups"][index]
     freeze_generation()
     check_schedule(group, restored=True)
@@ -337,7 +374,8 @@ def worker(index, dest):
     note(f"Worker {index}: {len(group)} objects in {duration}s. {archive.stat().st_size:,} bytes.")
 
 
-def collect(p, src):
+def collect(p, src, local=None):
+    require(local is None or 0 <= local < len(p["groups"]), "Invalid local worker")
     files = list(src.glob("part-*.zip"))
     require(len(files) == len(p["groups"]), "Missing or extra worker archives")
     plan_hash = digest(PLAN).encode()
@@ -351,6 +389,12 @@ def collect(p, src):
             for name in group:
                 path = Path(name)
                 require(path.resolve().is_relative_to(Path.cwd().resolve()), "Escaping output path")
+                if i == local:
+                    with z.open(name) as source:
+                        require(not path.is_symlink() and path.is_file() and path.stat().st_size and
+                                digest(path) == hashlib.file_digest(source, "sha256").hexdigest(),
+                                f"Changed local object: {name}")
+                    continue
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with z.open(name) as source, path.open("xb") as output:
                     shutil.copyfileobj(source, output, length=1024*1024)
@@ -359,10 +403,10 @@ def collect(p, src):
         archive.unlink()
 
 
-def link(src):
+def link(src, local=None):
     p = read_plan()
     freeze_generation()
-    collect(p, src)
+    collect(p, src, local)
     imported = {name for group in p["groups"] for name in group}
     remaining = imported.copy()
     # Treat verified outputs as source inputs to the remaining Ninja edges.
@@ -393,16 +437,21 @@ if __name__ == "__main__":
     report.add_argument("targets", nargs="+")
     bundle = commands.add_parser("snapshot", help="Save generated Ninja files for offline tests")
     bundle.add_argument("dest", type=Path)
+    commands.add_parser("patch-actions").add_argument("patch", type=Path)
     seed = commands.add_parser("plan")
     seed.add_argument("count", type=int)
     seed.add_argument("targets", nargs="+")
     shard = commands.add_parser("worker")
     shard.add_argument("index", type=int)
     shard.add_argument("dest", type=Path)
-    commands.add_parser("link").add_argument("src", type=Path)
+    finish = commands.add_parser("link")
+    finish.add_argument("src", type=Path)
+    finish.add_argument("--local", type=int)
     args = parser.parse_args()
     if args.operation == "snapshot":
         snapshot(args.dest)
+    elif args.operation == "patch-actions":
+        patch_actions(args.patch.resolve())
     elif args.operation == "inspect":
         inspect_graph(args.targets)
     elif args.operation == "plan":
@@ -410,4 +459,4 @@ if __name__ == "__main__":
     elif args.operation == "worker":
         worker(args.index, args.dest)
     else:
-        link(args.src)
+        link(args.src, args.local)
